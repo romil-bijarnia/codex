@@ -65,6 +65,23 @@ pub(crate) struct ExhaustedResponseRetry {
     pub(crate) retry_at: Option<tokio::time::Instant>,
 }
 
+/// Keep explicit rate-limit advice when a steer rebuilds the sampling request
+/// within this turn. Inferred delays and local reconnect backoff are preemptible.
+pub(crate) struct SamplingRateLimitDeadline(pub(crate) RetryAfter);
+
+pub(crate) fn rate_limit_retry_after(error: &CodexErr) -> Option<RetryAfter> {
+    match error.http_status_code_value() {
+        Some(429) => error.retry_after(),
+        _ => None,
+    }
+}
+
+fn rate_limit_retry_message(retry_after: RetryAfter) -> String {
+    let delay = retry_after.remaining_delay();
+    let seconds = delay.as_secs() + u64::from(delay.subsec_nanos() != 0);
+    format!("Server rate limit (429): {seconds}s retry wait")
+}
+
 /// Returns `Ok(())` when the caller should retry the request loop, or the original error when
 /// it is terminal or the retry budget is exhausted.
 #[tracing::instrument(level = "trace", skip_all, fields(request = ?request))]
@@ -120,7 +137,7 @@ pub(crate) async fn handle_response_stream_error(
             ?retry_delay,
             "stream connection failed; waiting to retry"
         );
-        sess.notify_stream_error(turn_context, "Reconnecting... waiting for network", err)
+        sess.notify_stream_error(turn_context, "Reconnecting... waiting for network", &err)
             .await;
         retry_state.connection_retries = retry_state.connection_retries.saturating_add(1);
         codex_client::record_retry!(retry_state.connection_retries, retry_delay, operation);
@@ -140,6 +157,10 @@ pub(crate) async fn handle_response_stream_error(
     if switched {
         // Changing transport must not bypass the server's retry deadline.
         if let Some(retry_after) = retry_after {
+            if let Some(rate_limit) = rate_limit_retry_after(&err) {
+                sess.notify_stream_error(turn_context, rate_limit_retry_message(rate_limit), &err)
+                    .await;
+            }
             tokio::time::sleep_until(retry_after.deadline()).await;
         }
         sess.send_event(
@@ -160,9 +181,11 @@ pub(crate) async fn handle_response_stream_error(
         retry_state.retries = retry_count;
         log_retry(request, turn_context, &err, retry_count, max_retries, delay);
 
-        // In release builds, hide the first websocket retry notification to reduce noisy
-        // transient reconnect messages. In debug builds, keep full visibility for diagnosis.
-        let report_error = retry_count > 1
+        // Suppress ordinary first WebSocket reconnects in release, but not explicit
+        // rate-limit waits: those can take much longer than a transient reconnect.
+        let rate_limit = rate_limit_retry_after(&err);
+        let report_error = rate_limit.is_some()
+            || retry_count > 1
             || cfg!(debug_assertions)
             || !sess.services.model_client.responses_websocket_enabled();
         if report_error {
@@ -170,8 +193,10 @@ pub(crate) async fn handle_response_stream_error(
             // happening instead of staring at a seemingly frozen screen.
             sess.notify_stream_error(
                 turn_context,
-                format!("Reconnecting... {retry_count}/{max_retries}"),
-                err,
+                rate_limit
+                    .map(rate_limit_retry_message)
+                    .unwrap_or_else(|| format!("Reconnecting... {retry_count}/{max_retries}")),
+                &err,
             )
             .await;
         }

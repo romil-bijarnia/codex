@@ -1,5 +1,27 @@
 use super::*;
 
+fn ends_rate_limit_status(notification: &ServerNotification) -> bool {
+    // Acknowledging user input and other bookkeeping doesn't mean inference resumed.
+    match notification {
+        ServerNotification::ItemStarted(event) => {
+            !matches!(&event.item.payload, ThreadItemPayload::UserMessage { .. })
+        }
+        ServerNotification::ItemCompleted(event) => {
+            !matches!(&event.item.payload, ThreadItemPayload::UserMessage { .. })
+        }
+        ServerNotification::AgentMessageDelta(_)
+        | ServerNotification::PlanDelta(_)
+        | ServerNotification::ReasoningSummaryTextDelta(_)
+        | ServerNotification::ReasoningTextDelta(_)
+        | ServerNotification::ReasoningSummaryPartAdded(_)
+        | ServerNotification::TurnStarted(_)
+        | ServerNotification::TurnCompleted(_)
+        | ServerNotification::Error(_)
+        | ServerNotification::ThreadClosed(_) => true,
+        _ => false,
+    }
+}
+
 impl ChatWidget {
     pub(crate) fn handle_server_notification(
         &mut self,
@@ -40,7 +62,10 @@ impl ChatWidget {
                 ..
             })
         );
-        if !is_resume_initial_replay && !is_retry_error {
+        if !is_resume_initial_replay
+            && !is_retry_error
+            && (!self.status_state.retrying_rate_limit || ends_rate_limit_status(&notification))
+        {
             self.restore_retry_status_header_if_present();
         }
         match notification {
@@ -223,17 +248,20 @@ impl ChatWidget {
                 if notification.will_retry {
                     if !from_replay {
                         let error = notification.error;
-                        let message =
-                            if let Some(AppServerCodexErrorInfo::ResponseStreamDisconnected {
+                        let rate_limited = matches!(
+                            error.codex_error_info,
+                            Some(AppServerCodexErrorInfo::ResponseStreamDisconnected {
                                 http_status_code: Some(429),
-                            }) = error.codex_error_info
-                                && let Some(attempt) =
-                                    error.message.strip_prefix("Reconnecting... ")
-                            {
-                                format!("Server is busy, reconnecting {attempt}")
-                            } else {
-                                error.message
-                            };
+                            })
+                        );
+                        let message = if rate_limited
+                            && let Some(attempt) = error.message.strip_prefix("Reconnecting... ")
+                        {
+                            format!("Server is busy, reconnecting {attempt}")
+                        } else {
+                            error.message
+                        };
+                        self.status_state.retrying_rate_limit = rate_limited;
                         self.on_stream_error(message, error.additional_details);
                     }
                 } else if from_replay || !safety_recourse::defer_error(self, &notification) {

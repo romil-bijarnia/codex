@@ -123,6 +123,7 @@ pub(super) struct StatusState {
     /// work and blocking prompts take precedence over this value.
     pub(super) program_status_after_turn: ProgramStatus,
     pub(super) retry_status_header: Option<String>,
+    pub(super) retrying_rate_limit: bool,
     pub(super) pending_status_indicator_restore: bool,
 }
 
@@ -137,6 +138,7 @@ impl Default for StatusState {
             terminal_title_status_kind: TerminalTitleStatusKind::Working,
             program_status_after_turn: ProgramStatus::Idle,
             retry_status_header: None,
+            retrying_rate_limit: false,
             pending_status_indicator_restore: false,
         }
     }
@@ -148,6 +150,7 @@ impl StatusState {
     }
 
     pub(super) fn take_retry_status_header(&mut self) -> Option<String> {
+        self.retrying_rate_limit = false;
         self.retry_status_header.take()
     }
 

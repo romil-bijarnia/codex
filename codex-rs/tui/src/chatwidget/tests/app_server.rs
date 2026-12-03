@@ -1956,13 +1956,20 @@ async fn live_app_server_interleaved_flush_repairs_mismatched_completion() {
     }
 }
 
+#[test_case::test_case("Reconnecting... 2/5", "Server is busy, reconnecting 2/5"; "older_backend")]
+#[test_case::test_case("Server rate limit (429): waiting to retry", "Server rate limit (429): waiting to retry"; "current_backend")]
 #[tokio::test]
-async fn live_app_server_stream_recovery_restores_previous_status_header() {
-    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+async fn live_app_server_stream_recovery_restores_previous_status_header(
+    message: &str,
+    header: &str,
+) {
+    let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    let thread_id = ThreadId::new();
+    chat.thread_id = Some(thread_id);
 
     chat.handle_server_notification(
         ServerNotification::TurnStarted(TurnStartedNotification {
-            thread_id: "thread-1".to_string(),
+            thread_id: thread_id.to_string(),
             turn: AppServerTurn {
                 id: "turn-1".to_string(),
                 root_turn_id: None,
@@ -1983,29 +1990,53 @@ async fn live_app_server_stream_recovery_restores_previous_status_header() {
         ServerNotification::Error(ErrorNotification {
             error: AppServerTurnError {
                 misalignment: None,
-                message: "Reconnecting... 2/5".to_string(),
+                message: message.to_string(),
                 codex_error_info: Some(CodexErrorInfo::ResponseStreamDisconnected {
                     http_status_code: Some(429),
                 }),
                 additional_details: None,
             },
             will_retry: true,
-            thread_id: "thread-1".to_string(),
+            thread_id: thread_id.to_string(),
             turn_id: "turn-1".to_string(),
         }),
         /*replay_kind*/ None,
     );
     drain_insert_history(&mut rx);
 
-    insta::assert_snapshot!(
-        chat.bottom_pane.status_widget().unwrap().header(),
-        @"Server is busy, reconnecting 2/5"
+    assert_eq!(chat.bottom_pane.status_widget().unwrap().header(), header);
+
+    let followup = "Please check the game files first.";
+    chat.bottom_pane
+        .set_composer_text(followup.to_string(), Vec::new(), Vec::new());
+    chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(next_submit_op(&mut op_rx), Op::UserTurn { .. }));
+    assert_eq!(chat.bottom_pane.status_widget().unwrap().header(), header);
+
+    chat.handle_server_notification(
+        ServerNotification::ItemStarted(ItemStartedNotification::new(
+            thread_id.to_string(),
+            "turn-1".to_string(),
+            AppServerThreadItemPayload::UserMessage {
+                id: "user-followup".to_string(),
+                client_id: None,
+                content: vec![AppServerUserInput::Text {
+                    text: followup.to_string(),
+                    text_elements: Vec::new(),
+                }],
+            },
+            /*started_at_ms*/ 0,
+        )),
+        /*replay_kind*/ None,
     );
+    assert_eq!(chat.bottom_pane.status_widget().unwrap().header(), header);
+    complete_user_message(&mut chat, "user-followup", followup);
+    assert_eq!(chat.bottom_pane.status_widget().unwrap().header(), header);
 
     chat.handle_server_notification(
         ServerNotification::AgentMessageDelta(
             codex_app_server_protocol::AgentMessageDeltaNotification {
-                thread_id: "thread-1".to_string(),
+                thread_id: thread_id.to_string(),
                 turn_id: "turn-1".to_string(),
                 item_id: "item-1".to_string(),
                 delta: "hello".to_string(),

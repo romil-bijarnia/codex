@@ -78,11 +78,7 @@ impl ChatWidget {
                         return;
                     }
                     // Submitted is emitted when user submits.
-                    // Reset any reasoning header only when we are actually submitting a turn.
-                    self.reasoning_buffer.clear();
-                    self.reasoning_header = None;
-                    self.reasoning_summary_parts.clear();
-                    self.set_status_header(String::from("Working"));
+                    self.reset_reasoning_status_for_submission();
                     self.submit_user_message_with_history_and_shell_escape_policy(
                         user_message,
                         UserMessageHistoryRecord::UserMessageText,
@@ -124,6 +120,16 @@ impl ChatWidget {
         }
         if had_modal_or_popup && self.bottom_pane.no_modal_or_popup_active() {
             self.maybe_send_next_queued_input();
+        }
+    }
+
+    pub(super) fn reset_reasoning_status_for_submission(&mut self) {
+        self.reasoning_buffer.clear();
+        self.reasoning_header = None;
+        self.reasoning_summary_parts.clear();
+        // A steer updates the prompt; it doesn't end the provider's cooldown.
+        if !self.status_state.retrying_rate_limit {
+            self.set_status_header(String::from("Working"));
         }
     }
 

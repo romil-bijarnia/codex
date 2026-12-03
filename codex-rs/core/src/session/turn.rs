@@ -40,8 +40,10 @@ use crate::responses_metadata::CodexResponsesMetadata;
 use crate::responses_metadata::CodexResponsesRequestKind;
 use crate::responses_retry::ResponsesStreamRequest;
 use crate::responses_retry::ResponsesStreamRetryState;
+use crate::responses_retry::SamplingRateLimitDeadline;
 use crate::responses_retry::handle_response_stream_error;
 use crate::responses_retry::is_terminal_sampling_outcome;
+use crate::responses_retry::rate_limit_retry_after;
 use crate::session::PreviousTurnSettings;
 use crate::session::TurnInput;
 use crate::session::daemon_recovery::RecordedTurnInput;
@@ -1958,6 +1960,28 @@ async fn run_sampling_request(
     } else {
         None
     };
+    if let Some(deadline) = turn_context
+        .extension_data
+        .get::<SamplingRateLimitDeadline>()
+    {
+        // Steering still drains and records its input immediately, but submitting
+        // the revised request must not bypass the active provider deadline.
+        if !deadline.0.remaining_delay().is_zero() {
+            let wait = tokio::time::sleep_until(deadline.0.deadline())
+                .or_cancel(&preempt)
+                .or_cancel(&cancellation_token)
+                .await?;
+            if wait.is_err() || preempt.is_cancelled() {
+                return Ok((
+                    SamplingRequestResult::preempted(/*mailbox_preempted*/ false),
+                    Vec::new(),
+                ));
+            }
+        }
+        turn_context
+            .extension_data
+            .remove::<SamplingRateLimitDeadline>();
+    }
     let base_instructions = sess.get_prompt_base_instructions().await;
 
     let tool_runtime = ToolCallRuntime::new(
@@ -2114,6 +2138,12 @@ async fn run_sampling_request(
                 return Err(err);
             }
         }
+        if let Some(retry_after) = rate_limit_retry_after(&err) {
+            // Store the deadline before entering the preemptible retry future.
+            turn_context
+                .extension_data
+                .insert(SamplingRateLimitDeadline(retry_after));
+        }
         let retry = handle_response_stream_error(
             &mut retry_state,
             max_retries,
@@ -2133,15 +2163,14 @@ async fn run_sampling_request(
         // to the turn loop. Terminal errors and exhausted retries must still propagate.
         if preempt.is_cancelled() || (draining_for_mailbox && matches!(retry, Ok(Ok(())))) {
             return Ok((
-                SamplingRequestResult {
-                    needs_follow_up: true,
-                    mailbox_preempted: draining_for_mailbox,
-                    last_agent_message: AssistantMessages::default(),
-                },
+                SamplingRequestResult::preempted(draining_for_mailbox),
                 notify_messages,
             ));
         }
         retry??;
+        turn_context
+            .extension_data
+            .remove::<SamplingRateLimitDeadline>();
         turn_context.turn_timing_state.record_sampling_retry();
     }
 }
@@ -2279,6 +2308,16 @@ struct SamplingRequestResult {
     /// Queued mail interrupted sampling and must be drained before the next request.
     mailbox_preempted: bool,
     last_agent_message: AssistantMessages,
+}
+
+impl SamplingRequestResult {
+    fn preempted(mailbox_preempted: bool) -> Self {
+        Self {
+            needs_follow_up: true,
+            mailbox_preempted,
+            last_agent_message: AssistantMessages::default(),
+        }
+    }
 }
 
 /// Ephemeral per-response state for streaming a single proposed plan.
