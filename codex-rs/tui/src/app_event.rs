@@ -539,6 +539,12 @@ pub(crate) enum AppEvent {
         path: std::result::Result<codex_utils_path_uri::PathUri, String>,
         location: Option<crate::markdown_render::SourceLocation>,
     },
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    NativePdfOpenFailed {
+        backend_id: crate::backend_id::BackendId,
+        source: ThreadId,
+        error: String,
+    },
     SidebarDocumentLoaded {
         backend_id: crate::backend_id::BackendId,
         parent: ThreadId,

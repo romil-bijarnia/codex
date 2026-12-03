@@ -25,6 +25,10 @@ use ratatui::layout::Position;
 use ratatui::widgets::Widget;
 use unicode_segmentation::UnicodeSegmentation;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "native_pdf.rs"]
+mod native_pdf;
+
 #[derive(Debug)]
 struct FileCell {
     source: String,
@@ -490,6 +494,32 @@ impl App {
             return Ok(());
         };
         let backend_id = server.backend_id();
+        // The resolver has identified the thread's host. Never interpret a remote
+        // app-server path as a path on the user's desktop.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if native_pdf::is_local_pdf(server.thread_params_mode(), &path) {
+            // Late responses may populate sidebar tabs, but must not launch a viewer.
+            if focus {
+                if self.config.active_project.is_trusted() {
+                    let tx = self.app_event_tx.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) = native_pdf::open(&path).await {
+                            tx.send(AppEvent::NativePdfOpenFailed {
+                                backend_id,
+                                source,
+                                error: format!("Could not open PDF {path}: {error:#}"),
+                            });
+                        }
+                    });
+                } else {
+                    self.chat_widget.add_error_message(
+                        "Opening a PDF in a desktop application requires a trusted workspace."
+                            .into(),
+                    );
+                }
+            }
+            return Ok(());
+        }
         let existing = self.sidebar().and_then(|pane| {
             pane.documents.iter().find_map(|(&id, doc)| {
                 (doc.backend == backend_id && doc.path == path)

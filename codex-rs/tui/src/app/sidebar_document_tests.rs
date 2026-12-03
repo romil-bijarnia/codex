@@ -660,6 +660,41 @@ size 123
         .expect("tab strip");
     let narrow_labels = visible_sidebar_row(&tui, strip, strip.y);
     insta::assert_snapshot!(narrow_labels, @"‹  1:f…ld/g…d×  2:f…ld/g…d×   +");
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        // A PDF click reaches this same resolved-document route as the Markdown click above.
+        // Use a bad PDF so the real desktop is never opened, even when running on a workstation.
+        app.config.active_project.trust_level =
+            Some(codex_protocol::config_types::TrustLevel::Trusted);
+        let pdf = dir.path().join("fake handout.PDF");
+        std::fs::write(&pdf, b"not a genuine PDF")?;
+        let path = PathUri::from_host_native_path(&pdf)?;
+        let before = app.sidebar().expect("open sidebar").documents.len();
+        Box::pin(app.open_resolved_document(
+            &mut tui,
+            &mut server,
+            parent,
+            AppServerPath::from_app_server(pdf.to_string_lossy().into_owned()),
+            path.clone(),
+            None,
+            /*focus*/ true,
+        ))
+        .await?;
+        let pane = app.sidebar().expect("original sidebar");
+        assert_eq!(pane.documents.len(), before);
+        assert!(!pane.opened_files.contains(&path));
+        let error = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(event) = events.recv().await {
+                if let AppEvent::NativePdfOpenFailed { source, error, .. } = event {
+                    assert_eq!(source, parent);
+                    return error;
+                }
+            }
+            panic!("no desktop PDF error received");
+        })
+        .await?;
+        assert!(error.contains("missing PDF header"), "{error}");
+    }
     server.shutdown().await?;
     Ok(())
 }
