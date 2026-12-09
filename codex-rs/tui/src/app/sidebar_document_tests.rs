@@ -16,7 +16,7 @@ use ratatui::style::Modifier;
 use unicode_width::UnicodeWidthStr;
 
 #[test]
-fn focused_markdown_link_opens_read_only_preview_only_with_workspace() -> Result<()> {
+fn remote_markdown_link_opens_read_only_preview_only_with_workspace() -> Result<()> {
     // The reader and embedded app server load full configurations on this thread.
     std::thread::Builder::new()
         .stack_size(16 * 1024 * 1024)
@@ -40,6 +40,8 @@ async fn document_preview_scenario() -> Result<()> {
         codex_utils_absolute_path::AbsolutePathBuf::try_from(dir.path().canonicalize()?)?;
     let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
     let parent = server.start_thread(&app.config).await?.session.thread_id;
+    // Exercise the remote preview over an in-process transport without launching desktop apps.
+    server.set_thread_params_mode_for_test(crate::app_server_session::ThreadParamsMode::Remote);
     attach_thread(&mut app, parent);
     app.transcript_cells = vec![Arc::new(AgentMarkdownCell::new(
         "[Guide](./guide.md)".into(),
@@ -662,19 +664,20 @@ size 123
     insta::assert_snapshot!(narrow_labels, @"‹  1:f…ld/g…d×  2:f…ld/g…d×   +");
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        // A PDF click reaches this same resolved-document route as the Markdown click above.
-        // Use a bad PDF so the real desktop is never opened, even when running on a workstation.
+        // Local file clicks use the desktop instead of creating a preview. A missing file
+        // exercises the error route without launching a desktop app.
+        server
+            .set_thread_params_mode_for_test(crate::app_server_session::ThreadParamsMode::Embedded);
         app.config.active_project.trust_level =
             Some(codex_protocol::config_types::TrustLevel::Trusted);
-        let pdf = dir.path().join("fake handout.PDF");
-        std::fs::write(&pdf, b"not a genuine PDF")?;
-        let path = PathUri::from_host_native_path(&pdf)?;
+        let file = dir.path().join("missing config.lua");
+        let path = PathUri::from_host_native_path(&file)?;
         let before = app.sidebar().expect("open sidebar").documents.len();
         Box::pin(app.open_resolved_document(
             &mut tui,
             &mut server,
             parent,
-            AppServerPath::from_app_server(pdf.to_string_lossy().into_owned()),
+            AppServerPath::from_app_server(file.to_string_lossy().into_owned()),
             path.clone(),
             None,
             /*focus*/ true,
@@ -685,15 +688,15 @@ size 123
         assert!(!pane.opened_files.contains(&path));
         let error = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while let Some(event) = events.recv().await {
-                if let AppEvent::NativePdfOpenFailed { source, error, .. } = event {
+                if let AppEvent::NativeFileOpenFailed { source, error, .. } = event {
                     assert_eq!(source, parent);
                     return error;
                 }
             }
-            panic!("no desktop PDF error received");
+            panic!("no desktop file error received");
         })
         .await?;
-        assert!(error.contains("missing PDF header"), "{error}");
+        assert!(error.contains("Could not open file"), "{error}");
     }
     server.shutdown().await?;
     Ok(())

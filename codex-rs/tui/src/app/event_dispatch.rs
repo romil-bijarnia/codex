@@ -3725,11 +3725,11 @@ impl App {
                 }
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            AppEvent::NativePdfOpenFailed { backend_id, source, error } => {
+            AppEvent::NativeFileOpenFailed { backend_id, source, error } => {
                 if app_server.backend_id() == backend_id && self.current_displayed_thread_id() == Some(source) {
                     self.chat_widget.add_error_message(error);
                 } else {
-                    tracing::warn!(%source, %error, "desktop PDF handoff failed");
+                    tracing::warn!(%source, %error, "desktop file handoff failed");
                 }
             }
             AppEvent::SidebarDocumentLoaded { backend_id, parent, request, result } => {

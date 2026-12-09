@@ -540,7 +540,7 @@ pub(crate) enum AppEvent {
         location: Option<crate::markdown_render::SourceLocation>,
     },
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    NativePdfOpenFailed {
+    NativeFileOpenFailed {
         backend_id: crate::backend_id::BackendId,
         source: ThreadId,
         error: String,

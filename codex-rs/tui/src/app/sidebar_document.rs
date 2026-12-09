@@ -1,4 +1,4 @@
-//! Read-only Markdown previews use the focused thread's workspace and app-server.
+//! Local files open in their desktop app; remote previews use the focused thread's app-server.
 
 use super::sidebar::PaneFocus;
 use super::sidebar::SidebarContent;
@@ -26,8 +26,8 @@ use ratatui::widgets::Widget;
 use unicode_segmentation::UnicodeSegmentation;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[path = "native_pdf.rs"]
-mod native_pdf;
+#[path = "native_file.rs"]
+mod native_file;
 
 #[derive(Debug)]
 struct FileCell {
@@ -497,23 +497,23 @@ impl App {
         // The resolver has identified the thread's host. Never interpret a remote
         // app-server path as a path on the user's desktop.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if native_pdf::is_local_pdf(server.thread_params_mode(), &path) {
-            // Late responses may populate sidebar tabs, but must not launch a viewer.
+        if native_file::is_local_file(server.thread_params_mode(), &path) {
+            // A late or unfocused response must never launch a desktop application.
             if focus {
                 if self.config.active_project.is_trusted() {
                     let tx = self.app_event_tx.clone();
                     tokio::spawn(async move {
-                        if let Err(error) = native_pdf::open(&path).await {
-                            tx.send(AppEvent::NativePdfOpenFailed {
+                        if let Err(error) = native_file::open(&path).await {
+                            tx.send(AppEvent::NativeFileOpenFailed {
                                 backend_id,
                                 source,
-                                error: format!("Could not open PDF {path}: {error:#}"),
+                                error: format!("Could not open file {path}: {error:#}"),
                             });
                         }
                     });
                 } else {
                     self.chat_widget.add_error_message(
-                        "Opening a PDF in a desktop application requires a trusted workspace."
+                        "Opening a file in a desktop application requires a trusted workspace."
                             .into(),
                     );
                 }

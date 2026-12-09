@@ -646,6 +646,7 @@ async fn closing_the_first_preview_populates_the_files_chooser() -> Result<()> {
     enable_side_retention(&mut app)?;
     tui.set_owned_screen(/*owned*/ true)?;
 
+    server.set_thread_params_mode_for_test(crate::app_server_session::ThreadParamsMode::Remote);
     let original_path = codex_app_server_client::AppServerPath::from_app_server("notes.md");
     let path = server
         .resolve_thread_file(thread_id, &original_path)

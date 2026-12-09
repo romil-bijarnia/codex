@@ -1683,6 +1683,11 @@ impl AppServerSession {
         self.thread_params_mode
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_thread_params_mode_for_test(&mut self, mode: ThreadParamsMode) {
+        self.thread_params_mode = mode;
+    }
+
     fn session_config_with_effective_service_tier(&self, config: &Config) -> Config {
         let Some(model) = config.model.as_deref().or(self.default_model.as_deref()) else {
             return config.clone();
