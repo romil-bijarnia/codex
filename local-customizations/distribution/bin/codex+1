@@ -128,7 +128,7 @@ def repair_legacy_session_index(source, destination):
 
 
 def prepare_config_home():
-    """Keep one writable config and share all other Codex state by symlink."""
+    """Keep writable config and picker preferences while sharing other state."""
     source_home = shared_home()
     CONFIG_HOME.mkdir(parents=True, exist_ok=True, mode=0o700)
     CONFIG_HOME.chmod(0o700)
@@ -142,6 +142,11 @@ def prepare_config_home():
                 continue
             raise RuntimeError(f'{command_label()} shared-state link changed: {destination}')
         if destination.exists():
+            # The picker atomically replaces its JSON symlink when saving a
+            # selection. Its regular data/lock files can legitimately be local;
+            # retain them without merging histories or replacing a live lock.
+            if source.name in ('mention_usage.json', 'mention_usage.lock') and destination.is_file():
+                continue
             if source.name == 'session_index.jsonl' and repair_legacy_session_index(source, destination):
                 continue
             raise RuntimeError(f'{command_label()} overlay has an unexpected file: {destination}')

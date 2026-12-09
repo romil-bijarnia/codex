@@ -21,6 +21,87 @@ def load_launcher():
 
 
 class PlusOneLauncherTests(unittest.TestCase):
+    def test_picker_atomic_save_survives_repeated_launches(self):
+        launcher = load_launcher()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            shared = root / 'shared'
+            shared.mkdir()
+            (shared / 'config.toml').write_text('model = "example-model"\n')
+            (shared / 'auth.json').write_text('{}\n')
+            (shared / 'sessions').mkdir()
+            usage = shared / 'mention_usage.json'
+            usage.write_text('["earlier-selection"]\n')
+            lock = shared / 'mention_usage.lock'
+            lock.touch()
+            launcher.ROOT = root / 'installation'
+            launcher.CONFIG_HOME = launcher.ROOT / 'home'
+            launcher.shared_home = lambda: shared
+            _, config = launcher.prepare_config_home()
+            original_config = config.read_bytes()
+            local = launcher.CONFIG_HOME / usage.name
+            self.assertTrue(local.is_symlink())
+            replacement = launcher.CONFIG_HOME / '.picker-write'
+            replacement.write_text('["earlier-selection", "recent-selection"]\n')
+            replacement.replace(local)  # Same rename semantics as the native writer.
+            self.assertFalse(local.is_symlink())
+            saved = local.read_bytes()
+            for _ in range(2):
+                launcher.prepare_config_home()
+                self.assertEqual(local.read_bytes(), saved)
+                self.assertEqual(usage.read_text(), '["earlier-selection"]\n')
+                self.assertEqual(config.read_bytes(), original_config)
+                self.assertTrue((launcher.CONFIG_HOME / lock.name).samefile(lock))
+                for name in ('auth.json', 'sessions'):
+                    self.assertTrue((launcher.CONFIG_HOME / name).is_symlink())
+                    self.assertTrue((launcher.CONFIG_HOME / name).samefile(shared / name))
+
+    def test_existing_picker_files_are_preserved_without_content_validation(self):
+        for name, content in [('mention_usage.json', ''), ('mention_usage.json', 'malformed'),
+                              ('mention_usage.lock', '')]:
+            with self.subTest(name=name, content=content), tempfile.TemporaryDirectory() as temporary:
+                launcher = load_launcher()
+                root = Path(temporary)
+                shared = root / 'shared'
+                shared.mkdir()
+                source = shared / name
+                source.write_text('shared contents')
+                launcher.ROOT = root / 'installation'
+                launcher.CONFIG_HOME = launcher.ROOT / 'home'
+                launcher.CONFIG_HOME.mkdir(parents=True)
+                local = launcher.CONFIG_HOME / name
+                local.write_text(content)
+                inode = local.stat().st_ino
+                launcher.shared_home = lambda: shared
+                launcher.prepare_config_home()
+                self.assertEqual(local.read_text(), content)
+                self.assertEqual(local.stat().st_ino, inode)
+                self.assertEqual(source.read_text(), 'shared contents')
+
+    def test_picker_exception_preserves_other_state_and_link_guards(self):
+        for name, kind in [('auth.json', 'file'), ('mention_usage.json', 'directory'),
+                           ('mention_usage.lock', 'directory'), ('mention_usage.json', 'redirected-link')]:
+            with self.subTest(name=name, kind=kind), tempfile.TemporaryDirectory() as temporary:
+                launcher = load_launcher()
+                root = Path(temporary)
+                shared = root / 'shared'
+                shared.mkdir()
+                (shared / name).write_text('shared contents')
+                launcher.ROOT = root / 'installation'
+                launcher.CONFIG_HOME = launcher.ROOT / 'home'
+                launcher.CONFIG_HOME.mkdir(parents=True)
+                local = launcher.CONFIG_HOME / name
+                if kind == 'file':
+                    local.write_text('unexpected private state')
+                elif kind == 'directory':
+                    local.mkdir()
+                else:
+                    local.symlink_to(root / 'wrong-target')
+                launcher.shared_home = lambda: shared
+                with self.assertRaises(RuntimeError):
+                    launcher.prepare_config_home()
+                self.assertEqual((shared / name).read_text(), 'shared contents')
+
     def test_overlay_uses_stock_prompt_without_changing_shared_config(self):
         launcher = load_launcher()
         with tempfile.TemporaryDirectory() as temporary:
