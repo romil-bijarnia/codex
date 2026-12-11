@@ -134,8 +134,10 @@ trust_level = "trusted"
             assert child in term.text(), "Handoff result omitted the saved child's ID"
             phase = "failure" if fail else "success"
             (output / f"handoff-{phase}.txt").write_text(term.text())
-            term.command("/status")
-            term.read(1)
+            # The alpha's /status is a tabbed modal. The configured thread-ID
+            # footer identifies the selected chat without opening another view;
+            # the next-message history assertion below verifies actual routing.
+            term.read(.25)
             assert source in term.text(), "Fork replaced the original selected chat"
             message = f"parent after handoff {phase}"
             term.command(message)

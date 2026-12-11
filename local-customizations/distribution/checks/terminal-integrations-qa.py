@@ -13,7 +13,7 @@ import subprocess
 import sys
 import threading
 import time
-import tomllib
+from urllib.parse import parse_qs, urlsplit
 
 sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location("daybreak_qa", Path(__file__).with_name('terminal-qa.py'))
@@ -103,7 +103,31 @@ trust_level = "trusted"
 
 def voice_checks(binary, output):
     root, profile, workspace = profile_setup(output, "voices")
-    terminal = Terminal(binary, profile, workspace)
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), VoiceSettingsServer)
+    server.selected_voice = "juniper"
+    server.requests = []
+    server.writes = []
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    catalog = json.loads((Path.home() / ".codex/models_cache.json").read_text())
+    (profile / "models.json").write_text(json.dumps({"models": catalog["models"]}))
+    config = (profile / "config.toml").read_text().replace(
+        'model_provider = "local-qa"', f'''model_provider = "openai"
+cli_auth_credentials_store = "file"
+model_catalog_json = {json.dumps(str(profile / "models.json"))}
+chatgpt_base_url = "http://127.0.0.1:{server.server_port}"
+openai_base_url = "http://127.0.0.1:{server.server_port}/v1"''')
+    (profile / "config.toml").write_text(config)
+    token = jwt({"exp": int(time.time()) + 86400, "iat": int(time.time()),
+        "https://api.openai.com/auth": {"chatgpt_user_id": "local-qa-user",
+            "chatgpt_account_id": "local-qa-account", "chatgpt_plan_type": "pro"}})
+    (profile / "auth.json").write_text(json.dumps({"auth_mode": "chatgpt", "tokens": {
+        "id_token": token, "access_token": token, "refresh_token": "local-fixture",
+        "account_id": "local-qa-account"},
+        "last_refresh": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}))
+    proxies = {name: "http://127.0.0.1:9" for name in (
+        "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")}
+    proxies.update(NO_PROXY="127.0.0.1,localhost", no_proxy="127.0.0.1,localhost")
+    terminal = Terminal(binary, profile, workspace, extra_env=proxies)
     checks = []
 
     def selected_voice():
@@ -115,7 +139,7 @@ def voice_checks(binary, output):
 
     def choose_voice(name):
         # The current picker is a navigable catalogue, not a searchable text box.
-        # V3 adds voices before Aube/Bubbie, so do not assume a fixed row offset.
+        # Use the synthetic account catalog's names rather than a fixed row offset.
         terminal.send("\x1b[H")
         visited = []
         for _ in range(64):
@@ -141,36 +165,38 @@ def voice_checks(binary, output):
         assert "juniper" in visited and "maple" in visited, visited
         assert "No results" not in terminal.text(), terminal.text()
         (root / "aube-picker.txt").write_text(terminal.text())
-        (root / "v3-navigation.json").write_text(json.dumps(visited, indent=2) + "\n")
+        (root / "synthetic-catalog-navigation.json").write_text(json.dumps(visited, indent=2) + "\n")
         terminal.send("\r")
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
-            saved = tomllib.loads((profile / "config.toml").read_text())
-            if saved.get("realtime", {}).get("voice") == "aube":
+            if server.selected_voice == "aube":
                 break
             terminal.read()
-        assert saved.get("realtime", {}).get("voice") == "aube", saved.get("realtime")
-        checks.append("Current V3 catalogue navigation reaches Aube beyond the base voices and its selection persists")
+        assert server.selected_voice == "aube", server.requests
+        assert server.writes == ["aube"], server.writes
+        checks.append("Synthetic account voice catalog navigation reaches Aube and saves it through the account settings API")
         terminal.command("/voice settings")
         terminal.wait("Choose a voice")
         terminal.send("\x1b[B")
         terminal.send("\r")
         terminal.wait("Select voice")
         assert selected_voice() == "aube", terminal.text()
-        checks.append("Reopening the picker highlights the persisted Aube selection")
+        checks.append("Reopening the picker restores the Aube selection from the synthetic account settings API")
         choose_voice("bubbie")
         assert "No results" not in terminal.text(), terminal.text()
         (root / "bubbie-picker.txt").write_text(terminal.text())
         terminal.send("\x1b")
         terminal.wait("Voice settings")
-        saved = tomllib.loads((profile / "config.toml").read_text())
-        assert saved["realtime"]["voice"] == "aube"
-        checks.append("Bubbie remains reachable and cancelling returns to voice settings without changing the saved voice")
+        assert server.selected_voice == "aube" and server.writes == ["aube"], server.requests
+        checks.append("Synthetic Bubbie remains reachable and cancelling returns to voice settings without another account settings write")
         return checks
     finally:
         (root / "terminal.txt").write_text(terminal.text())
         (root / "terminal.raw").write_bytes(terminal.output)
         terminal.close()
+        (root / "requests.json").write_text(json.dumps(server.requests, indent=2) + "\n")
+        server.shutdown()
+        server.server_close()
 
 
 class ReminderServer(http.server.BaseHTTPRequestHandler):
@@ -199,6 +225,54 @@ class ReminderServer(http.server.BaseHTTPRequestHandler):
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
             pass
+
+
+class VoiceSettingsServer(ReminderServer):
+    """Local account API fixture, not evidence of the live voice catalog."""
+
+    def voice_response(self, status, body):
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def record(self):
+        path = urlsplit(self.path)
+        query = parse_qs(path.query)
+        self.server.requests.append({"method": self.command, "path": path.path, "query": query})
+        return path.path, query
+
+    def do_GET(self):
+        path, query = self.record()
+        if path == "/backend-api/settings/voices":
+            if query.get("voice_mode") != ["wingman"]:
+                self.voice_response(400, {"error": "Expected voice_mode=wingman"})
+                return
+            self.voice_response(200, {"selected": self.server.selected_voice,
+                "voices": [{"voice": name, "name": name.title(), "description": "Synthetic local fixture",
+                            "accent": None, "preview_url": None}
+                           for name in ("juniper", "maple", "aube", "bubbie")]})
+        elif path.endswith("/accounts/check"):
+            self.voice_response(200, {"accounts": [{"id": "local-qa-account", "plan_type": "pro",
+                "can_access_with_session": True,
+                "workspace_backend_origin": "https://chatgpt.com",
+                "account_routing_override": "NO_CONSTRAINT"}]})
+        else:
+            self.voice_response(200, {"data": [], "plugins": [], "has_more": False})
+
+    def do_PATCH(self):
+        path, query = self.record()
+        voice = query.get("value", [None])[0]
+        if (path != "/backend-api/settings/account_user_setting"
+                or query.get("feature") != ["voice_name"]
+                or voice not in ("juniper", "maple", "aube", "bubbie")):
+            self.voice_response(400, {"error": "Unexpected synthetic settings write"})
+            return
+        self.server.selected_voice = voice
+        self.server.writes.append(voice)
+        self.voice_response(200, {})
 
 
 def jwt(payload):
