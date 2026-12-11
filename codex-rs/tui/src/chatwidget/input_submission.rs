@@ -1,6 +1,7 @@
 //! User-message and shell-prompt submission behavior for `ChatWidget`.
 
 use super::*;
+use crate::mention_codec::HistoryMentionMode;
 use codex_app_server_protocol::ImageReference;
 use codex_utils_path_uri::LegacyAppPathString;
 
@@ -84,22 +85,19 @@ impl ChatWidget {
     }
 
     pub(super) fn submit_user_message(&mut self, user_message: UserMessage) {
-        let _accepted = self.submit_user_message_with_history_record(
-            user_message,
-            UserMessageHistoryRecord::UserMessageText,
-        );
+        let _accepted = self.submit_prompt(user_message, UserMessageSource::Prompt);
     }
 
-    pub(super) fn submit_user_message_with_history_record(
+    pub(super) fn submit_prompt(
         &mut self,
         user_message: UserMessage,
-        history_record: UserMessageHistoryRecord,
+        source: UserMessageSource,
     ) -> bool {
         self.submit_user_message_with_history_and_shell_escape_policy(
             user_message,
-            history_record,
+            UserMessageHistoryRecord::UserMessageText,
             ShellEscapePolicy::Allow,
-            UserMessageSource::Prompt,
+            source,
         )
         .0
     }
@@ -188,7 +186,9 @@ impl ChatWidget {
         {
             let model_prompt = matches!(
                 source,
-                UserMessageSource::Prompt | UserMessageSource::DirectEnter
+                UserMessageSource::Prompt
+                    | UserMessageSource::DirectEnter
+                    | UserMessageSource::StartupPrompt
             ) && (shell_escape_policy == ShellEscapePolicy::Disallow
                 || !user_message.text.starts_with('!'));
             // A prepared submission was accepted before any messages queued behind it.
@@ -223,7 +223,9 @@ impl ChatWidget {
         if !self.is_session_configured() {
             let model_prompt = matches!(
                 source,
-                UserMessageSource::Prompt | UserMessageSource::DirectEnter
+                UserMessageSource::Prompt
+                    | UserMessageSource::DirectEnter
+                    | UserMessageSource::StartupPrompt
             ) && (shell_escape_policy == ShellEscapePolicy::Disallow
                 || !user_message.text.starts_with('!'));
             tracing::warn!("cannot submit user message before session is configured; queueing");
@@ -246,6 +248,19 @@ impl ChatWidget {
             && user_message.local_images.is_empty()
             && user_message.remote_image_urls.is_empty()
         {
+            return (false, None);
+        }
+        if self.thread_params_mode != crate::ThreadParamsMode::Cloud
+            && user_message
+                .mention_bindings
+                .iter()
+                .any(|binding| codex_core_plugins::remote::is_cloud_skill_uri(&binding.path))
+        {
+            self.add_error_message("Remove the Cloud skill or send this prompt in Cloud.".into());
+            self.restore_user_message_to_composer(user_message_for_restore(
+                user_message,
+                &history_record,
+            ));
             return (false, None);
         }
         if (!user_message.local_images.is_empty() || !user_message.remote_image_urls.is_empty())
@@ -328,7 +343,9 @@ impl ChatWidget {
                 CloudSubmissionIntent::StartOrSteer,
                 UserMessageSource::Prompt,
             ),
-            UserMessageSource::Prompt => (CloudSubmissionIntent::StartIfIdle, source),
+            UserMessageSource::StartupPrompt | UserMessageSource::Prompt => {
+                (CloudSubmissionIntent::StartIfIdle, source)
+            }
             UserMessageSource::QuestionAnswer => (
                 CloudSubmissionIntent::QuestionAnswer {
                     during_turn: !render_in_history,
@@ -337,10 +354,36 @@ impl ChatWidget {
             ),
             UserMessageSource::SafetyRecourse => (CloudSubmissionIntent::UseKnownTurn, source),
         };
+        let mut selected_app_ids = HashSet::new();
         if !text.is_empty() {
+            let mut wire_elements = app_server_text_elements(&text_elements);
+            let use_link = |binding: &MentionBinding| {
+                self.thread_params_mode == crate::ThreadParamsMode::Cloud
+                    || (binding.path.contains('?')
+                        && crate::mention_codec::is_cloud_plugin_mention_path(&binding.path))
+            };
+            let wire_text = if mention_bindings.iter().any(use_link) {
+                crate::mention_codec::rewrite_mention_elements(
+                    &text,
+                    &mut wire_elements,
+                    &mention_bindings,
+                    |binding, _| {
+                        if !use_link(binding) {
+                            return None;
+                        }
+                        let link = crate::mention_codec::format_cloud_mention_link(binding)?;
+                        if let Some(id) = binding.path.strip_prefix("app://") {
+                            selected_app_ids.insert(id.to_string());
+                        }
+                        Some(link)
+                    },
+                )
+            } else {
+                text.clone()
+            };
             items.push(UserInput::Text {
-                text: text.clone(),
-                text_elements: app_server_text_elements(&text_elements),
+                text: wire_text,
+                text_elements: wire_elements,
             });
         }
 
@@ -361,7 +404,9 @@ impl ChatWidget {
         let mut selected_skill_paths = HashSet::new();
         let mut selected_plugin_ids: HashSet<String> = HashSet::new();
 
-        if let Some(skills) = self.bottom_pane.skills() {
+        if self.thread_params_mode != crate::ThreadParamsMode::Cloud
+            && let Some(skills) = self.bottom_pane.skills()
+        {
             skill_names_lower = skills
                 .iter()
                 .map(|skill| skill.name.to_ascii_lowercase())
@@ -405,7 +450,9 @@ impl ChatWidget {
             }
         }
 
-        if let Some(plugins) = self.plugins_for_mentions() {
+        if self.thread_params_mode != crate::ThreadParamsMode::Cloud
+            && let Some(plugins) = self.plugins_for_mentions()
+        {
             for binding in &mention_bindings {
                 let Some(plugin_config_name) = binding
                     .path
@@ -429,7 +476,6 @@ impl ChatWidget {
             }
         }
 
-        let mut selected_app_ids: HashSet<String> = HashSet::new();
         if let Some(apps) = self.connectors_for_mentions() {
             for binding in &mention_bindings {
                 let Some(app_id) = binding
@@ -503,6 +549,7 @@ impl ChatWidget {
         let pending_steer = (!render_in_history).then(|| PendingSteer {
             client_id: client_user_message_id.clone(),
             admitted_turn_id: None,
+            retry_on_interrupt: false,
             optimistically_rendered: false,
             user_message: UserMessage {
                 text: text.clone(),
@@ -526,12 +573,12 @@ impl ChatWidget {
             cloud_submission,
             client_user_message_id.clone(),
             items,
-            self.config.cwd.to_path_buf(),
+            self.session_cwd().to_path_buf(),
             AskForApproval::from(self.config.permissions.approval_policy.value()),
             active_permission_profile,
             effective_mode.model().to_string(),
             effective_mode.reasoning_effort(),
-            /*summary*/ None,
+            crate::app_server_session::reasoning_summary_from_config(&self.config),
             service_tier,
             /*final_output_json_schema*/ None,
             collaboration_mode,
@@ -555,6 +602,7 @@ impl ChatWidget {
         let render_before_submit =
             render_in_history && matches!(&self.codex_op_target, CodexOpTarget::AppEvent);
         if render_before_submit {
+            self.transcript.cloud_prompt_id = Some(client_user_message_id.clone());
             self.on_user_message_display(user_message_display_for_history(
                 submitted_message.clone(),
                 &history_record,
@@ -611,6 +659,11 @@ impl ChatWidget {
                 text,
                 &encoded_mentions,
                 elements,
+                if self.thread_params_mode == crate::ThreadParamsMode::Cloud {
+                    HistoryMentionMode::Cloud
+                } else {
+                    HistoryMentionMode::Standard
+                },
             ));
         }
 
@@ -624,6 +677,7 @@ impl ChatWidget {
             self.safety_buffering_prompt = Some(submitted_message.clone());
             self.safety_buffering_source = source;
             if !render_before_submit {
+                self.transcript.cloud_prompt_id = Some(client_user_message_id.clone());
                 self.on_user_message_display(user_message_display_for_history(
                     submitted_message,
                     &history_record,
@@ -632,7 +686,7 @@ impl ChatWidget {
         }
 
         if render_in_history {
-            self.last_rendered_user_message_client_id = Some(client_user_message_id);
+            self.remember_optimistic_user_message(client_user_message_id);
         }
         if let Some(display) = submitted_image_display {
             // Match the server echo's portable media without changing the locally rendered cell.

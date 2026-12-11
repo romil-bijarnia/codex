@@ -8,6 +8,7 @@ use crate::guardian::GuardianReviewContext;
 use crate::hook_runtime::run_permission_request_hooks;
 use crate::sandboxing::SandboxPermissions;
 use crate::session::NetworkApprovalTurn;
+use crate::session::command_approval::CommandApproval;
 use crate::session::session::Session;
 use crate::tools::hook_names::HookToolName;
 use crate::tools::runtimes::apply_patch::ApplyPatchApprovalKey;
@@ -475,7 +476,7 @@ pub(crate) struct ApprovalResolution {
 }
 
 impl ApprovalResolution {
-    pub(super) fn user(decision: ReviewDecision) -> Self {
+    pub(crate) fn user(decision: ReviewDecision) -> Self {
         Self {
             decision,
             source: ApprovalResolutionSource::User,

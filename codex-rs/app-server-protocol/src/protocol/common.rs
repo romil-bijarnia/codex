@@ -18,6 +18,9 @@ use serde::Deserialize;
 use serde::Serialize;
 use strum_macros::Display;
 
+/// The message board's `clientInfo.name` during app-server initialization.
+pub const MESSAGE_BOARD_CLIENT_NAME: &str = "codex_message_board";
+
 /// Authentication mode for OpenAI-backed providers.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Display, JsonSchema, TS)]
 #[serde(rename_all = "lowercase")]
@@ -213,6 +216,9 @@ macro_rules! serialization_scope_expr {
 /// `response` types. Also generates a `export_client_responses()` function to
 /// export all response types to TypeScript.
 macro_rules! client_request_definitions {
+    // A history page can reuse its original Vec. Its public schema always describes one array.
+    (@schema $response:ty) => { $response };
+    (@schema $response:ty, $schema:ty) => { $schema };
     (
         $(
             $(#[experimental($reason:expr)])?
@@ -223,6 +229,7 @@ macro_rules! client_request_definitions {
                 serialization: $serialization:ident $( ( $($serialization_args:tt)* ) )?,
                 $(manual_payload_conversion: $manual_payload_conversion:ident,)?
                 response: $response:ty,
+                $(stable_schema: $stable_schema:ty, experimental_schema: $experimental_schema:ty,)?
             }
         ),* $(,)?
     ) => {
@@ -339,6 +346,7 @@ macro_rules! client_request_definitions {
         #[allow(clippy::large_enum_variant)]
         pub enum ClientResponsePayload {
             $( $variant($response), )*
+            FsReadFileBytes(v2::FsReadFileBytes),
             InterruptConversation(v1::InterruptConversationResponse),
         }
 
@@ -353,6 +361,10 @@ macro_rules! client_request_definitions {
                             })
                         }
                     )*
+                    Self::FsReadFileBytes(file) => Some(ClientResponse::FsReadFile {
+                        request_id,
+                        response: file.into(),
+                    }),
                     Self::InterruptConversation(_) => None,
                 }
             }
@@ -425,17 +437,26 @@ macro_rules! client_request_definitions {
         #[cfg(test)]
         pub fn export_client_responses(
             out_dir: &::std::path::Path,
+            experimental_api: bool,
         ) -> ::std::result::Result<(), ::ts_rs::ExportError> {
             $(
-                <$response as ::ts_rs::TS>::export_all_to(out_dir)?;
+                $(if !experimental_api {
+                    <$stable_schema as ::ts_rs::TS>::export_all_to(out_dir)?;
+                } else)? {
+                    <client_request_definitions!(@schema $response $(, $experimental_schema)?) as ::ts_rs::TS>::export_all_to(out_dir)?;
+                }
             )*
             Ok(())
         }
 
         #[cfg(test)]
-        pub(crate) fn visit_client_response_types(v: &mut impl ::ts_rs::TypeVisitor) {
+        pub(crate) fn visit_client_response_types(v: &mut impl ::ts_rs::TypeVisitor, experimental_api: bool) {
             $(
-                v.visit::<$response>();
+                $(if !experimental_api {
+                    v.visit::<$stable_schema>();
+                } else)? {
+                    v.visit::<client_request_definitions!(@schema $response $(, $experimental_schema)?)>();
+                }
             )*
         }
 
@@ -443,10 +464,17 @@ macro_rules! client_request_definitions {
         #[allow(clippy::vec_init_then_push)]
         pub fn export_client_response_schemas(
             out_dir: &::std::path::Path,
+            experimental_api: bool,
         ) -> ::anyhow::Result<Vec<GeneratedSchema>> {
             let mut schemas = Vec::new();
             $(
-                schemas.push(write_json_schema::<$response>(out_dir, stringify!($response))?);
+                // The stable type names the public schema in both export sets.
+                let name = [$(stringify!($stable_schema),)? stringify!($response)][0];
+                schemas.push($(if !experimental_api {
+                    write_json_schema::<$stable_schema>(out_dir, name)?
+                } else)? {
+                    write_json_schema::<client_request_definitions!(@schema $response $(, $experimental_schema)?)>(out_dir, name)?
+                });
             )*
             Ok(schemas)
         }
@@ -610,6 +638,7 @@ client_request_definitions! {
     },
     ThreadDelete => "thread/delete" {
         params: v2::ThreadDeleteParams,
+        inspect_params: true,
         serialization: thread_id(params.thread_id),
         response: v2::ThreadDeleteResponse,
     },
@@ -729,6 +758,13 @@ client_request_definitions! {
         params: v2::ThreadSectionMoveParams,
         serialization: thread_id(params.thread_id),
         response: v2::ThreadSectionMoveResponse,
+    },
+    #[experimental("thread/environment/attach")]
+    /// Add a prepared environment to a thread with an active turn (stdio host only).
+    ThreadEnvironmentAttach => "thread/environment/attach" {
+        params: v2::ThreadEnvironmentAttachParams,
+        serialization: thread_id(params.thread_id),
+        response: v2::ThreadEnvironmentAttachResponse,
     },
     #[experimental("thread/settings/update")]
     ThreadSettingsUpdate => "thread/settings/update" {
@@ -885,6 +921,29 @@ client_request_definitions! {
         serialization: None,
         response: v2::ThreadSearchResponse,
     },
+    #[experimental("thread/search/stream")]
+    /// Search with best-effort incremental `thread/search/partial` notifications. The final
+    /// response is authoritative for results, ordering, and cursors.
+    ThreadSearchStream => "thread/search/stream" {
+        params: v2::ThreadSearchParams,
+        serialization: None,
+        manual_payload_conversion: manual,
+        response: v2::ThreadSearchResponse,
+    },
+    #[experimental("thread/search/cancel")]
+    ThreadSearchCancel => "thread/search/cancel" {
+        params: v2::ThreadSearchCancelParams,
+        serialization: None,
+        response: v2::ThreadSearchCancelResponse,
+    },
+    #[experimental("thread/search/stream/cancel")]
+    /// Cancel a `thread/search/stream` request on this connection.
+    ThreadSearchStreamCancel => "thread/search/stream/cancel" {
+        params: v2::ThreadSearchCancelParams,
+        serialization: None,
+        manual_payload_conversion: manual,
+        response: v2::ThreadSearchCancelResponse,
+    },
     #[experimental("thread/searchOccurrences")]
     ThreadSearchOccurrences => "thread/searchOccurrences" {
         params: v2::ThreadSearchOccurrencesParams,
@@ -910,16 +969,27 @@ client_request_definitions! {
     },
     ThreadTurnsList => "thread/turns/list" {
         params: v2::ThreadTurnsListParams,
+        inspect_params: true,
         // Explicitly concurrent: this primarily reads append-only rollout storage.
         serialization: None,
-        response: v2::ThreadTurnsListResponse,
+        response: v2::ThreadTurnsListPage<v2::ThreadTurnRows>,
+        stable_schema: v2::ThreadTurnsListResponse,
+        experimental_schema: v2::ThreadTurnsListPage<Vec<v2::ThreadListTurn>>,
+    },
+    #[experimental("thread/metadata/list")]
+    ThreadMetadataList => "thread/metadata/list" {
+        params: v2::ThreadMetadataListParams,
+        serialization: None,
+        response: v2::ThreadMetadataListResponse,
     },
     ThreadItemsList => "thread/items/list" {
         params: v2::ThreadItemsListParams,
         inspect_params: true,
         // Explicitly concurrent: this primarily reads append-only rollout storage.
         serialization: None,
-        response: v2::ThreadItemsListResponse,
+        response: v2::ThreadItemsListPage<v2::ThreadItemRows>,
+        stable_schema: v2::ThreadItemsListResponse,
+        experimental_schema: v2::ThreadItemsListPage<Vec<v2::ThreadListEntry>>,
     },
     #[experimental("thread/items/read")]
     ThreadItemsRead => "thread/items/read" {
@@ -1057,6 +1127,12 @@ client_request_definitions! {
         params: v2::FsCreateDirectoryParams,
         serialization: None,
         response: v2::FsCreateDirectoryResponse,
+    },
+    #[experimental("fs/createUniqueDirectory")]
+    FsCreateUniqueDirectory => "fs/createUniqueDirectory" {
+        params: v2::FsCreateUniqueDirectoryParams,
+        serialization: None,
+        response: v2::FsCreateUniqueDirectoryResponse,
     },
     FsGetMetadata => "fs/getMetadata" {
         params: v2::FsGetMetadataParams,
@@ -1455,6 +1531,19 @@ client_request_definitions! {
         params: #[ts(optional, as = "Option<GetAccountTokenUsageParamsTypeScript>", inline)] #[serde(default, skip_serializing_if = "Option::is_none")] v2::NullableGetAccountTokenUsageParams,
         serialization: None,
         response: v2::GetAccountTokenUsageResponse,
+    },
+
+    #[experimental("account/voiceSettings/read")]
+    AccountVoiceSettingsRead => "account/voiceSettings/read" {
+        params: #[ts(optional, as = "Option<v2::AccountVoiceSettingsReadParams>")] #[serde(default, skip_serializing_if = "Option::is_none")] v2::NullableAccountVoiceSettingsReadParams,
+        serialization: None,
+        response: v2::AccountVoiceSettingsReadResponse,
+    },
+    #[experimental("account/voiceSettings/write")]
+    AccountVoiceSettingsWrite => "account/voiceSettings/write" {
+        params: v2::AccountVoiceSettingsWriteParams,
+        serialization: global("account-auth"),
+        response: v2::AccountVoiceSettingsWriteResponse,
     },
 
     GetWorkspaceMessages => "account/workspaceMessages/read" {
@@ -1934,7 +2023,7 @@ server_request_definitions! {
     /// Execute a dynamic tool call on the client.
     DynamicToolCall => "item/tool/call" {
         params: v2::DynamicToolCallParams,
-        response: v2::DynamicToolCallResponse,
+        response: v2::DynamicToolCallResult,
     },
 
     ChatgptAuthTokensRefresh => "account/chatgptAuthTokens/refresh" {
@@ -2078,6 +2167,8 @@ server_notification_definitions! {
     #[experimental("thread/settings/updated")]
     ThreadSettingsUpdated => "thread/settings/updated" (v2::ThreadSettingsUpdatedNotification),
     ThreadTokenUsageUpdated => "thread/tokenUsage/updated" (v2::ThreadTokenUsageUpdatedNotification),
+    #[experimental("thread/sample/textDelta")]
+    ThreadSampleTextDelta => "thread/sample/textDelta" (v2::ThreadSampleTextDeltaNotification),
     TurnStarted => "turn/started" (v2::TurnStartedNotification),
     HookStarted => "hook/started" (v2::HookStartedNotification),
     TurnCompleted => "turn/completed" (v2::TurnCompletedNotification),
@@ -2102,6 +2193,8 @@ server_notification_definitions! {
     /// Stream base64-encoded stdout/stderr chunks for a running `process/spawn` session.
     #[experimental("process/outputDelta")]
     ProcessOutputDelta => "process/outputDelta" (v2::ProcessOutputDeltaNotification),
+    #[experimental("thread/search/partial")]
+    ThreadSearchPartial => "thread/search/partial" (v2::ThreadSearchPartialNotification),
     /// Final exit notification for a `process/spawn` session.
     #[experimental("process/exited")]
     ProcessExited => "process/exited" (v2::ProcessExitedNotification),
@@ -2212,7 +2305,6 @@ mod tests {
     use codex_protocol::protocol::ConversationTextRole;
     use codex_protocol::protocol::RealtimeConversationVersion;
     use codex_protocol::protocol::RealtimeOutputModality;
-    use codex_protocol::protocol::RealtimeVoice;
     use codex_utils_absolute_path::AbsolutePathBuf;
     use codex_utils_absolute_path::test_support::PathBufExt;
     use codex_utils_absolute_path::test_support::test_path_buf;
@@ -2775,6 +2867,7 @@ mod tests {
             request_id: request_id(),
             params: v2::ThreadTurnsListParams {
                 thread_id: "thread-1".to_string(),
+                defer_images: false,
                 cursor: None,
                 limit: None,
                 sort_direction: None,
@@ -2787,6 +2880,7 @@ mod tests {
             request_id: request_id(),
             params: v2::ThreadItemsListParams {
                 thread_id: "thread-1".to_string(),
+                defer_images: false,
                 turn_id: None,
                 cursor: None,
                 limit: None,
@@ -3347,7 +3441,7 @@ mod tests {
                     recency_at: Some(3),
                     status: v2::ThreadStatus::Idle,
                     path: None,
-                    cwd: cwd.clone(),
+                    cwd: cwd.clone().into(),
                     cli_version: "0.0.0".to_string(),
                     source: v2::SessionSource::Exec,
                     can_accept_direct_input: None,
@@ -3357,12 +3451,13 @@ mod tests {
                     git_info: None,
                     name: None,
                     daybreak_enabled: None,
+                    daybreak_program_propagation_enrolled: None,
                     turns: Vec::new(),
                 },
                 model: "gpt-5".to_string(),
                 model_provider: "openai".to_string(),
                 service_tier: None,
-                cwd,
+                cwd: cwd.into(),
                 runtime_workspace_roots: Vec::new(),
                 instruction_sources: vec![
                     codex_utils_path_uri::LegacyAppPathString::from_abs_path(&absolute_path(
@@ -3420,6 +3515,7 @@ mod tests {
                         "gitInfo": null,
                         "name": null,
                         "daybreakEnabled": null,
+                        "daybreakProgramPropagationEnrolled": null,
                         "turns": []
                     },
                     "model": "gpt-5",
@@ -3489,11 +3585,13 @@ mod tests {
                 v2::LoginAccountParams::AmazonBedrock {
                     api_key: "secret".to_string(),
                     region: "us-west-2".to_string(),
+                    provider_id: None,
                 },
                 json!({
                     "type": "amazonBedrock",
                     "apiKey": "secret",
-                    "region": "us-west-2"
+                    "region": "us-west-2",
+                    "providerId": null
                 }),
             ),
             (
@@ -3502,13 +3600,15 @@ mod tests {
                     secret_access_key: "secret-access-key".to_string(),
                     session_token: Some("session-token".to_string()),
                     region: "us-west-2".to_string(),
+                    provider_id: Some(v2::BedrockProviderId::AmazonBedrockRuntime),
                 },
                 json!({
                     "type": "amazonBedrockAccessKeys",
                     "accessKeyId": "access-key-id",
                     "secretAccessKey": "secret-access-key",
                     "sessionToken": "session-token",
-                    "region": "us-west-2"
+                    "region": "us-west-2",
+                    "providerId": "amazon-bedrock-runtime"
                 }),
             ),
         ] {
@@ -4178,7 +4278,6 @@ mod tests {
                 voice_session_id: Some("voice_789".to_string()),
                 transport: None,
                 version: Some(RealtimeConversationVersion::V3),
-                voice: Some(RealtimeVoice::Marin),
             },
         };
         assert_eq!(
@@ -4217,8 +4316,7 @@ mod tests {
                     "realtimeSessionId": "sess_456",
                     "voiceSessionId": "voice_789",
                     "transport": null,
-                    "version": "v3",
-                    "voice": "marin"
+                    "version": "v3"
                 }
             }),
             serde_json::to_value(&request)?,
@@ -4251,7 +4349,6 @@ mod tests {
                 voice_session_id: None,
                 transport: None,
                 version: None,
-                voice: None,
             },
         };
         assert_eq!(
@@ -4276,8 +4373,7 @@ mod tests {
                     "realtimeSessionId": null,
                     "voiceSessionId": null,
                     "transport": null,
-                    "version": null,
-                    "voice": null
+                    "version": null
                 }
             }),
             serde_json::to_value(&default_prompt_request)?,
@@ -4306,7 +4402,6 @@ mod tests {
                 voice_session_id: None,
                 transport: None,
                 version: None,
-                voice: None,
             },
         };
         assert_eq!(
@@ -4332,8 +4427,7 @@ mod tests {
                     "realtimeSessionId": null,
                     "voiceSessionId": null,
                     "transport": null,
-                    "version": null,
-                    "voice": null
+                    "version": null
                 }
             }),
             serde_json::to_value(&null_prompt_request)?,
@@ -4348,8 +4442,7 @@ mod tests {
                 "codexResponseHandoffPrefix": "",
                 "outputModality": "audio",
                 "realtimeSessionId": null,
-                "transport": null,
-                "voice": null
+                "transport": null
             }
         });
         assert_eq!(
@@ -4365,8 +4458,7 @@ mod tests {
                 "outputModality": "audio",
                 "prompt": null,
                 "realtimeSessionId": null,
-                "transport": null,
-                "voice": null
+                "transport": null
             }
         });
         assert_eq!(
@@ -4608,7 +4700,7 @@ mod tests {
                 thread_settings: v2::ThreadSettings {
                     disabled_plugin_ids: Vec::new(),
                     environments: Some(Vec::new()),
-                    cwd: absolute_path("/tmp/repo"),
+                    cwd: absolute_path("/tmp/repo").into(),
                     approval_policy: v2::AskForApproval::Never,
                     approvals_reviewer: v2::ApprovalsReviewer::User,
                     sandbox_policy: v2::SandboxPolicy::DangerFullAccess,

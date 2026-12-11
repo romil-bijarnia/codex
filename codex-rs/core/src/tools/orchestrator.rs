@@ -18,9 +18,9 @@ use crate::tools::sandboxing::ToolCtx;
 use crate::tools::sandboxing::ToolError;
 use crate::tools::sandboxing::ToolRuntime;
 use crate::tools::sandboxing::default_exec_approval_requirement;
+use crate::tools::sandboxing::ensure_executor_can_escalate_with_denied_reads;
 use crate::tools::sandboxing::ensure_native_sandbox;
 use crate::tools::sandboxing::sandbox_override_for_first_attempt;
-use crate::tools::sandboxing::unsandboxed_execution_allowed;
 use codex_otel::ToolDecisionSource;
 use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::error::SandboxErr;
@@ -31,8 +31,10 @@ use codex_protocol::permissions::file_system_root;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::ReviewDecision;
 use codex_sandboxing::SandboxManager;
+use codex_sandboxing::SandboxSelection;
 use codex_sandboxing::SandboxType;
 use codex_sandboxing::policy_transforms::effective_network_sandbox_policy;
+use codex_utils_path_uri::PathConvention;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -64,9 +66,7 @@ impl ToolOrchestrator {
             &tool_ctx.step_context.environments,
             attempt.enforce_managed_network,
             network_approval_spec,
-        )
-        .await
-        {
+        ) {
             Ok(network_approval) => network_approval,
             Err(err) => return (Err(err), None),
         };
@@ -79,25 +79,13 @@ impl ToolOrchestrator {
             tool_name: tool_ctx.tool_name.clone(),
         };
         let attempt_with_network_approval = SandboxAttempt {
-            sandbox_override: attempt.sandbox_override,
-            sandbox: attempt.sandbox,
-            sandbox_requested: attempt.sandbox_requested,
-            permissions: attempt.permissions,
-            exec_server_permissions: attempt.exec_server_permissions,
-            enforce_managed_network: attempt.enforce_managed_network,
-            manager: attempt.manager,
-            sandbox_cwd: attempt.sandbox_cwd,
-            workspace_roots: attempt.workspace_roots,
-            sandbox_exe: attempt.sandbox_exe,
-            use_legacy_landlock: attempt.use_legacy_landlock,
-            windows_sandbox_type: attempt.windows_sandbox_type,
-            windows_sandbox_level: attempt.windows_sandbox_level,
             network_denial_cancellation_token: network_approval
                 .as_ref()
                 .map(ActiveNetworkApproval::cancellation_token),
             network_proxy: network_approval
                 .as_ref()
                 .map(ActiveNetworkApproval::execution_proxy),
+            ..*attempt
         };
         let run_result = tool
             .run(req, &attempt_with_network_approval, &attempt_tool_ctx)
@@ -107,10 +95,9 @@ impl ToolOrchestrator {
             return (run_result, None);
         };
 
-        let deferred = network_approval.into_deferred();
+        let deferred = Some(network_approval.into_deferred());
         if run_result.is_err() {
-            let finalize_result =
-                finish_deferred_network_approval(&tool_ctx.session, deferred).await;
+            let finalize_result = finish_deferred_network_approval(deferred);
             if let Err(err) = finalize_result {
                 return (Err(err), None);
             }

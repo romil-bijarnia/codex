@@ -6,7 +6,7 @@
   "target": "aarch64-unknown-linux-gnu",
   "resource_target": "aarch64-unknown-linux-musl",
   "upstream_channel": "alpha",
-  "upstream_release": "rust-v0.171.0-alpha.12",
-  "upstream_commit": "7e5fd57f4baa48e4d33e0d062fcdaf1e5ee3beaf",
-  "resource_sha256": "d520ea2cf859996cea5aea7a4e19e3afa50464671b68cb8cf63cb35fb7866b06"
+  "upstream_release": "rust-v0.178.0-alpha.3",
+  "upstream_commit": "807becaa7354a2a729d08d54ea172526c1ec7d80",
+  "resource_sha256": "d6eb95b3630890be48e1cc39a8b6e4894eb0443961c84d037b06d101bc8c072e"
 }

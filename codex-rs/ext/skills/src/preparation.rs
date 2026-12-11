@@ -4,6 +4,7 @@
 use crate::HostSkillsSnapshot;
 use crate::SkillsExtensionConfig;
 use crate::catalog::SkillCatalog;
+use crate::catalog::SkillSourceKind;
 use crate::catalog::apply_plugin_denials;
 use crate::provider::SkillListQuery;
 use crate::provider::attribute_executor_plugins;
@@ -11,8 +12,13 @@ use crate::sources::SkillProviders;
 use crate::state::SkillsSessionState;
 use crate::state::SkillsThreadState;
 use crate::step_state::CatalogStatus;
+use crate::step_state::HostReads;
 use crate::step_state::SkillsStepState;
+use crate::tools::listed_name;
 use codex_extension_api::StepPreparationInput;
+use codex_utils_plugins::mcp_connector::sanitize_slug;
+use std::collections::HashMap;
+use std::collections::HashSet;
 
 pub(crate) async fn prepare_catalogs(
     thread_state: &SkillsThreadState,
@@ -44,15 +50,86 @@ pub(crate) async fn prepare_catalogs(
     } else {
         CatalogStatus::Disabled
     };
+    let mut catalog = thread_state.prepare_step_catalog(cloud, executor, discovery_v2);
+    catalog.cloud_plugin_names = input
+        .selected_plugins
+        .hosted_plugin_display_names
+        .iter()
+        .filter(|(_, title)| title.contains(|c: char| c.is_ascii_alphanumeric()))
+        .map(|(id, title)| (id.clone(), sanitize_slug(title)))
+        .collect();
+    set_cloud_prompt_names(&mut catalog.merged, &catalog.cloud_plugin_names);
+    let tools_enabled =
+        discovery_v2 || cloud_enabled || !input.ready_selected_capability_roots.is_empty();
+    // A host-only step can add a V2 read tool without changing an existing V1 tool set.
+    let host_only = !tools_enabled
+        && host_catalog
+            .as_ref()
+            .is_some_and(|host| host.entries.iter().any(|entry| entry.enabled));
+    let host_reads = input
+        .step_store
+        .get::<crate::HostSkillsRead>()
+        .filter(|_| discovery_v2 || host_only)
+        .map(|runtime| HostReads {
+            runtime,
+            snapshot: HostSkillsSnapshot::for_step(input.step_store, input.turn_store),
+            settings: std::sync::OnceLock::new(),
+        });
     SkillsStepState {
+        host_reads,
         discovery_v2,
-        tools_enabled: cloud_enabled
-            || !input.ready_selected_capability_roots.is_empty()
-            || discovery_v2,
-        catalog: thread_state.prepare_step_catalog(cloud, executor, discovery_v2),
+        tools_enabled,
+        catalog,
         host_catalog,
         cloud_status,
         config,
+    }
+}
+
+/// Keep readable cloud labels distinct from each other and from every visible
+/// name accepted by the skill tools, including shortened names from `skills.list`.
+fn set_cloud_prompt_names(catalog: &mut SkillCatalog, plugin_names: &HashMap<String, String>) {
+    if plugin_names.is_empty() {
+        return;
+    }
+    let mut candidates = HashMap::new();
+    let mut names = HashSet::new();
+    for (index, entry) in catalog.entries.iter().enumerate() {
+        if !entry.is_model_visible() {
+            continue;
+        }
+        names.insert(entry.name.as_str());
+        names.insert(listed_name(&entry.name));
+        if entry.authority.kind != SkillSourceKind::Cloud {
+            continue;
+        }
+        let Some((prefix, skill)) = entry.name.split_once(':') else {
+            continue;
+        };
+        let Some(("dev" | "app", suffix)) = prefix.split_once('-') else {
+            continue;
+        };
+        if suffix.len() != 32 || !suffix.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let Some(plugin) = entry
+            .remote_plugin_id
+            .as_ref()
+            .and_then(|id| plugin_names.get(id))
+        else {
+            continue;
+        };
+        let name = format!("{plugin}:{skill}");
+        candidates
+            .entry(name)
+            .and_modify(|index| *index = None)
+            .or_insert(Some(index));
+    }
+    candidates.retain(|name, _| !names.contains(name.as_str()));
+    for (name, index) in candidates {
+        if let Some(index) = index {
+            catalog.entries[index].prompt_name = Some(name);
+        }
     }
 }
 
@@ -67,6 +144,7 @@ async fn discover_executor_catalog(
         turn_id: Some(input.turn_id.to_string()),
         executor_roots: input.ready_selected_capability_roots.to_vec(),
         host_snapshot: None,
+        include_plugin_descriptions: false,
         include_host_skills: false,
         include_bundled_skills: config.bundled_skills_enabled,
         include_cloud_skills: cloud_enabled,
@@ -82,6 +160,7 @@ async fn discover_executor_catalog(
         .await
 }
 
+#[tracing::instrument(name = "skills.host.discover_catalog", skip_all)]
 async fn discover_host_catalog(
     providers: &SkillProviders,
     input: &StepPreparationInput<'_>,
@@ -89,7 +168,7 @@ async fn discover_host_catalog(
 ) -> Option<SkillCatalog> {
     let host_snapshot = HostSkillsSnapshot::for_step(input.step_store, input.turn_store)
         .filter(|_| providers.has_host_provider())?;
-    if !config.include_instructions && !config.shadow_selection_enabled {
+    if !config.include_instructions {
         return Some(SkillCatalog::default());
     }
     Some(
@@ -98,6 +177,7 @@ async fn discover_host_catalog(
                 turn_id: Some(input.turn_id.to_string()),
                 executor_roots: Vec::new(),
                 host_snapshot: Some(host_snapshot),
+                include_plugin_descriptions: false,
                 include_host_skills: true,
                 include_bundled_skills: false,
                 include_cloud_skills: false,

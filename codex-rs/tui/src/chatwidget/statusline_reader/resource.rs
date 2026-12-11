@@ -6,7 +6,7 @@ use codex_app_server_protocol::McpResourceContent;
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(super) enum ReadIssue {
-    #[error("timed out after 1 second")]
+    #[error("timed out after 5 seconds")]
     TimedOut,
     #[error("failed in transport")]
     Transport,
@@ -44,6 +44,15 @@ pub(super) enum Failure {
     Snapshot,
     #[error("Resource read: {0}.")]
     Read(#[from] ReadIssue),
+}
+
+impl Failure {
+    pub(super) fn metric_kind(&self) -> &'static str {
+        match self {
+            Self::LookupTimedOut | Self::Read(ReadIssue::TimedOut) => "timeout",
+            Self::LookupUnavailable | Self::Snapshot | Self::Read(_) => "error",
+        }
+    }
 }
 
 pub(super) fn decode_tree(uri: &str, contents: &[McpResourceContent]) -> Result<UiTree, ReadIssue> {

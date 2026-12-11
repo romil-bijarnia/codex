@@ -97,12 +97,13 @@ pub(super) async fn spawn_review_thread(
     per_turn_config.service_tier = step_settings.service_tier.clone();
     let per_turn_config = Arc::new(per_turn_config);
     let review_turn_id = sub_id.to_string();
+    // TODO(anp): Carry each parent environment's permissions and sandbox into review metadata.
     #[allow(deprecated)]
     let windows_sandbox_selection = parent_turn_context
         .initial_environments
-        .primary()
+        .resolve_env(/*target*/ None)
         .map(TurnEnvironment::windows_sandbox_selection_for_turn_metadata)
-        .unwrap_or_else(|| {
+        .unwrap_or_else(|_| {
             crate::tools::sandboxing::configured_windows_sandbox_selection(
                 parent_turn_context
                     .config

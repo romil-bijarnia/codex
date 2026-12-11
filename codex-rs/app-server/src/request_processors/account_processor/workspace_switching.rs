@@ -41,6 +41,11 @@ impl AccountRequestProcessor {
             })
             .collect();
         if params.refresh_workspace_metadata {
+            if self.active_login.lock().await.is_some() {
+                return Err(invalid_request(
+                    "Finish or cancel the current login before refreshing workspaces",
+                ));
+            }
             let accounts = self.workspace_memberships(&auth).await?;
             workspaces = accounts
                 .accounts
@@ -97,8 +102,18 @@ impl AccountRequestProcessor {
         &self,
         auth: &CodexAuth,
     ) -> Result<codex_backend_client::AccountsCheckResponse, JSONRPCErrorError> {
+        let layers = self
+            .config_manager
+            .load_config_layers(/*cwd*/ None)
+            .await
+            .map_err(|_| internal_error("Failed to load workspace policy"))?;
+        if self.auth_manager.auth_change_state_for(auth).is_none() {
+            return Err(invalid_request(
+                "Authentication changed while loading workspace policy",
+            ));
+        }
         let client = BackendClient::from_auth(
-            self.config.chatgpt_base_url.clone(),
+            codex_cloud_config::account_check_base_url(&layers, auth.is_fedramp_account()),
             auth,
             self.config.http_client_factory(),
         );
@@ -228,7 +243,8 @@ impl AccountRequestProcessor {
 
     async fn reload_workspace_config(&self) {
         self.config_manager
-            .update_managed_config_loader(self.auth_manager.clone(), &self.config);
+            .update_managed_config_loader(self.auth_manager.clone(), &self.config)
+            .await;
         self.config_manager
             .sync_default_client_residency_requirement()
             .await;

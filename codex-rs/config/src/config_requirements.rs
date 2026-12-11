@@ -9,8 +9,10 @@ use codex_protocol::config_types::ForcedLoginMethod;
 use codex_protocol::config_types::SandboxMode;
 use codex_protocol::config_types::ToolResultLogConfig;
 use codex_protocol::config_types::WebSearchMode;
+use codex_protocol::models::ManagedFileSystemPermissions;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::openai_models::ReasoningEffort;
+use codex_protocol::permissions::grants_root_write;
 use codex_protocol::protocol::AskForApproval;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use serde::Deserialize;
@@ -21,6 +23,7 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fmt;
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::str::FromStr;
 use wildmatch::WildMatchPattern;
@@ -39,6 +42,7 @@ use crate::browser_computer_use_requirements::ComputerUseRequirementsToml;
 use crate::config_toml::ConfigToml;
 use crate::mcp_requirements::validate_mcp_server_requirement;
 use crate::mcp_types::AppToolApproval;
+use crate::permissions_toml::CredentialPermissionsToml;
 use crate::permissions_toml::PermissionProfileToml;
 use crate::types::AuthCredentialsStoreMode;
 use crate::types::FeedbackConfigToml;
@@ -166,6 +170,8 @@ impl<T> std::ops::DerefMut for ConstrainedWithSource<T> {
 /// normalization.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConfigRequirements {
+    /// Only [gateway] enrollment can supply the managed Gateway URL and OAuth grant.
+    pub gateway_enrolled: bool,
     pub allowed_login_methods: Option<Sourced<Vec<ForcedLoginMethod>>>,
     pub allowed_chatgpt_workspaces: Option<Sourced<Vec<String>>>,
     pub cli_auth_credentials_store: Option<Sourced<AuthCredentialsStoreMode>>,
@@ -175,6 +181,7 @@ pub struct ConfigRequirements {
     pub log_dir: Option<Sourced<AbsolutePathBuf>>,
     pub model_catalog_json: Option<Sourced<AbsolutePathBuf>>,
     pub model_provider: Option<Sourced<String>>,
+    pub allowed_model_providers: Option<Sourced<Vec<String>>>,
     pub model_providers: Option<Sourced<HashMap<String, ModelProviderInfo>>>,
     pub check_for_update_on_startup: Option<Sourced<bool>>,
     pub allow_login_shell: Option<Sourced<bool>>,
@@ -187,6 +194,7 @@ pub struct ConfigRequirements {
     pub web_search_mode: ConstrainedWithSource<WebSearchMode>,
     pub allow_managed_hooks_only: Option<Sourced<bool>>,
     pub allow_appshots: Option<Sourced<bool>>,
+    pub allow_local: Option<Sourced<bool>>,
     pub allow_remote_control: Option<Sourced<bool>>,
     pub computer_use: Option<Sourced<ComputerUseRequirementsToml>>,
     pub feature_requirements: Option<Sourced<FeatureRequirementsToml>>,
@@ -214,6 +222,7 @@ pub struct ConfigRequirements {
 impl Default for ConfigRequirements {
     fn default() -> Self {
         Self {
+            gateway_enrolled: false,
             allowed_login_methods: None,
             allowed_chatgpt_workspaces: None,
             cli_auth_credentials_store: None,
@@ -223,6 +232,7 @@ impl Default for ConfigRequirements {
             log_dir: None,
             model_catalog_json: None,
             model_provider: None,
+            allowed_model_providers: None,
             model_providers: None,
             check_for_update_on_startup: None,
             allow_login_shell: None,
@@ -250,6 +260,7 @@ impl Default for ConfigRequirements {
             ),
             allow_managed_hooks_only: None,
             allow_appshots: None,
+            allow_local: None,
             allow_remote_control: None,
             computer_use: None,
             feature_requirements: None,
@@ -274,6 +285,11 @@ impl Default for ConfigRequirements {
 }
 
 impl ConfigRequirements {
+    /// An omitted requirement leaves local Codex available.
+    pub fn local_allowed(&self) -> bool {
+        self.allow_local.as_ref().is_none_or(|policy| policy.value)
+    }
+
     /// Returns whether a model slug or its supported provider alias requires auto-review.
 
     pub fn managed_auth_policy(&self) -> ManagedAuthPolicy {
@@ -370,14 +386,17 @@ pub enum NetworkDomainPermissionToml {
 }
 
 impl NetworkDomainPermissionToml {
-    /// Unsupported patterns retain their exact spelling. They can never compare equal
-    /// to a valid selector and disappear when two published declarations are combined.
-    pub(crate) fn pattern_identity(self, pattern: &str) -> Result<String, String> {
+    pub(crate) fn canonical_pattern(self, pattern: &str) -> anyhow::Result<String> {
         match self {
             Self::Allow => codex_network_proxy::canonical_allow_pattern(pattern),
             Self::Deny => codex_network_proxy::canonical_deny_pattern(pattern),
         }
-        .map_err(|_| pattern.to_owned())
+    }
+
+    /// Unsupported patterns compare only by their exact spelling.
+    pub(crate) fn pattern_identity(self, pattern: &str) -> Result<String, String> {
+        self.canonical_pattern(pattern)
+            .map_err(|_| pattern.to_owned())
     }
 }
 
@@ -450,6 +469,16 @@ pub struct NetworkRequirementsToml {
 }
 
 impl NetworkRequirementsToml {
+    pub(crate) fn validate_domain_patterns(&self) -> anyhow::Result<()> {
+        for (pattern, rule) in self.domains.iter().flat_map(|domains| &domains.entries) {
+            rule.canonical_pattern(pattern)?;
+        }
+        for pattern in self.review_domains.iter().flatten() {
+            codex_network_proxy::canonical_review_pattern(pattern)?;
+        }
+        Ok(())
+    }
+
     /// Compare the selector identities used by the proxy without modifying the published
     /// representation. Keep allow and deny contributions distinct, including shadowed grants.
     pub(crate) fn describes_same_policy(&self, other: &Self) -> bool {
@@ -589,9 +618,7 @@ impl<'de> Deserialize<'de> for NetworkRequirementsToml {
     }
 }
 
-/// Legacy list normalization is intentionally lossy: explicit empty legacy
-/// lists are treated as unset when converted to the canonical network
-/// permission shape.
+/// Empty legacy domain lists contribute no keyed rules.
 fn legacy_domain_permissions_from_lists(
     allowed_domains: Option<Vec<String>>,
     denied_domains: Option<Vec<String>>,
@@ -740,8 +767,9 @@ pub struct PermissionsRequirementsToml {
     // Keep the optional raw payload out of config-loading futures' inline storage.
     #[serde(default, deserialize_with = "deserialize_permissions_network")]
     pub network: Option<Box<NetworkRequirementsToml>>,
-    // `filesystem` and `network` are reserved for requirements-level
-    // constraints and cannot name profiles.
+    #[serde(default, deserialize_with = "deserialize_permissions_credentials")]
+    pub credentials: Option<CredentialPermissionsToml>,
+    // Shared requirements tables cannot name profiles.
     #[serde(default, flatten)]
     pub profiles: BTreeMap<String, PermissionProfileToml>,
 }
@@ -751,7 +779,10 @@ impl PermissionsRequirementsToml {
     pub(crate) fn take_network(table: &mut Option<Self>) -> Option<Box<NetworkRequirementsToml>> {
         let permissions = table.as_mut()?;
         let network = permissions.network.take()?;
-        if permissions.filesystem.is_none() && permissions.profiles.is_empty() {
+        if permissions.filesystem.is_none()
+            && permissions.credentials.is_none()
+            && permissions.profiles.is_empty()
+        {
             *table = None;
         }
         Some(network)
@@ -763,6 +794,32 @@ fn deserialize_permissions_network<'de, D>(
 ) -> Result<Option<Box<NetworkRequirementsToml>>, D::Error>
 where
     D: serde::Deserializer<'de>,
+{
+    deserialize_shared_permission_table(
+        deserializer,
+        "`permissions.network` in requirements.toml is reserved for shared network constraints; rename the managed profile (for example, to `network-access`) and update `default_permissions`, `allowed_permission_profiles`, and `extends`; check saved session profile references. Profiles named `network` in config.toml remain valid",
+    )
+}
+
+fn deserialize_permissions_credentials<'de, D>(
+    deserializer: D,
+) -> Result<Option<CredentialPermissionsToml>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_shared_permission_table(
+        deserializer,
+        "`permissions.credentials` in requirements.toml is reserved for shared credential policy; rename the managed profile (for example, to `credential-access`) and update `default_permissions`, `allowed_permission_profiles`, and `extends`; check saved session profile references. Profiles named `credentials` in config.toml remain valid",
+    )
+}
+
+fn deserialize_shared_permission_table<'de, D, T>(
+    deserializer: D,
+    rename_error: &'static str,
+) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
 {
     let table = toml::Table::deserialize(deserializer)?;
     if table.is_empty()
@@ -776,9 +833,7 @@ where
         .iter()
         .any(|key| table.contains_key(*key))
     {
-        return Err(D::Error::custom(
-            "`permissions.network` in requirements.toml is reserved for shared network constraints; rename the managed profile (for example, to `network-access`) and update `default_permissions`, `allowed_permission_profiles`, and `extends`; check saved session profile references. Profiles named `network` in config.toml remain valid",
-        ));
+        return Err(D::Error::custom(rename_error));
     }
     toml::Value::Table(table)
         .try_into()
@@ -1168,6 +1223,8 @@ pub(crate) fn merge_app_requirements_descending(
 /// Base config deserialized from system `requirements.toml` or MDM.
 #[derive(Deserialize, Debug, Clone, Default, PartialEq)]
 pub struct ConfigRequirementsToml {
+    /// Local shorthand expanded into config-server and model-provider requirements before merging.
+    pub gateway: Option<Box<crate::GatewayRequirementsToml>>,
     /// Required customer-hosted configuration server. Only local managed requirements may configure it.
     pub config_server: Option<crate::ConfigServer>,
     pub allowed_login_methods: Option<Vec<ForcedLoginMethod>>,
@@ -1183,6 +1240,9 @@ pub struct ConfigRequirementsToml {
     pub model_catalog_json: Option<AbsolutePathBuf>,
     /// Exact provider selection, overriding local and session configuration.
     pub model_provider: Option<String>,
+    /// Permitted inference providers. The first is the fallback when no provider is selected.
+    /// Custom IDs must have a managed definition. An empty list permits no inference.
+    pub allowed_model_providers: Option<Vec<String>>,
     /// Complete provider definitions; each entry replaces the configured provider.
     pub model_providers: Option<HashMap<String, ModelProviderInfo>>,
     pub check_for_update_on_startup: Option<bool>,
@@ -1198,6 +1258,8 @@ pub struct ConfigRequirementsToml {
     pub allow_managed_hooks_only: Option<bool>,
     pub allow_browser_and_computer_use: Option<bool>,
     pub allow_appshots: Option<bool>,
+    /// Whether policy permits Codex to run locally. Omission defaults to true after merging.
+    pub allow_local: Option<bool>,
     pub allow_remote_control: Option<bool>,
     pub computer_use: Option<ComputerUseRequirementsToml>,
     pub browser_use: Option<BrowserUseRequirementsToml>,
@@ -1232,6 +1294,11 @@ pub struct ConfigRequirementsToml {
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct OtelRequirementsToml {
+    pub headers_helper: Option<String>,
+    pub headers_helper_refresh_interval_ms: Option<NonZeroU64>,
+    // Computed during composition. A policy cannot grant a helper access to another layer's collector.
+    #[serde(skip)]
+    managed_helper_targets: OtelHeadersHelperTargets,
     pub tool_result: Option<ToolResultLogConfig>,
     pub log_sse_deltas: Option<bool>,
     pub log_user_prompt: Option<bool>,
@@ -1245,9 +1312,49 @@ pub struct OtelRequirementsToml {
     pub tracestate: Option<BTreeMap<String, BTreeMap<String, String>>>,
 }
 
+/// Signals whose collector may receive the configured helper's credentials.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OtelHeadersHelperTargets {
+    pub logs: bool,
+    pub traces: bool,
+    pub metrics: bool,
+}
+
+impl OtelHeadersHelperTargets {
+    fn merge_layer(&mut self, layer: &OtelRequirementsToml) {
+        let has_helper = layer.headers_helper.is_some();
+        let update = |target: &mut bool, exporter: &Option<OtelExporterKind>| {
+            // Replacing either side of the binding revokes the previous grant.
+            // An empty HTTP endpoint falls back to the process environment in the OTLP SDK.
+            if has_helper || exporter.is_some() {
+                *target = has_helper
+                    && matches!(exporter, Some(OtelExporterKind::OtlpHttp { endpoint, .. }) if !endpoint.is_empty());
+            }
+        };
+        update(&mut self.logs, &layer.exporter);
+        update(&mut self.traces, &layer.trace_exporter);
+        update(&mut self.metrics, &layer.metrics_exporter);
+    }
+}
+
 impl OtelRequirementsToml {
+    /// A managed helper serves its own layer's exporters. A user helper serves unmanaged exporters.
+    pub fn headers_helper_targets(&self) -> OtelHeadersHelperTargets {
+        if self.headers_helper.is_some() {
+            self.managed_helper_targets
+        } else {
+            OtelHeadersHelperTargets {
+                logs: self.exporter.is_none(),
+                traces: self.trace_exporter.is_none(),
+                metrics: self.metrics_exporter.is_none(),
+            }
+        }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
-        self.tool_result.is_none()
+        self.headers_helper.is_none()
+            && self.headers_helper_refresh_interval_ms.is_none()
+            && self.tool_result.is_none()
             && self.log_sse_deltas.is_none()
             && self.log_user_prompt.is_none()
             && self.log_agent_responses.is_none()
@@ -1332,6 +1439,7 @@ impl<T> std::ops::Deref for Sourced<T> {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ConfigRequirementsWithSources {
+    pub gateway_enrolled: bool,
     pub config_server: Option<Sourced<crate::ConfigServer>>,
     pub allowed_login_methods: Option<Sourced<Vec<ForcedLoginMethod>>>,
     pub allowed_chatgpt_workspaces: Option<Sourced<Vec<String>>>,
@@ -1342,6 +1450,7 @@ pub struct ConfigRequirementsWithSources {
     pub log_dir: Option<Sourced<AbsolutePathBuf>>,
     pub model_catalog_json: Option<Sourced<AbsolutePathBuf>>,
     pub model_provider: Option<Sourced<String>>,
+    pub allowed_model_providers: Option<Sourced<Vec<String>>>,
     pub model_providers: Option<Sourced<HashMap<String, ModelProviderInfo>>>,
     pub check_for_update_on_startup: Option<Sourced<bool>>,
     pub allow_login_shell: Option<Sourced<bool>>,
@@ -1355,6 +1464,7 @@ pub struct ConfigRequirementsWithSources {
     pub allow_managed_hooks_only: Option<Sourced<bool>>,
     pub allow_browser_and_computer_use: Option<Sourced<bool>>,
     pub allow_appshots: Option<Sourced<bool>>,
+    pub allow_local: Option<Sourced<bool>>,
     pub allow_remote_control: Option<Sourced<bool>>,
     pub computer_use: Option<Sourced<ComputerUseRequirementsToml>>,
     pub browser_use: Option<Sourced<BrowserUseRequirementsToml>>,
@@ -1399,6 +1509,7 @@ impl ConfigRequirementsWithSources {
         Ok(())
     }
 
+    /// Fill gaps in composed requirements. Expand local shorthand before calling this method.
     pub fn merge_unset_fields(&mut self, source: RequirementSource, other: ConfigRequirementsToml) {
         // For every field in `other` that is `Some`, if the corresponding field
         // in `self` is `None`, copy the value from `other` into `self`.
@@ -1417,6 +1528,7 @@ impl ConfigRequirementsWithSources {
         // Destructure without `..` so adding fields to `ConfigRequirementsToml`
         // forces this merge logic to be updated.
         let ConfigRequirementsToml {
+            gateway: _,
             config_server: _,
             allowed_login_methods: _,
             allowed_chatgpt_workspaces: _,
@@ -1427,6 +1539,7 @@ impl ConfigRequirementsWithSources {
             log_dir: _,
             model_catalog_json: _,
             model_provider: _,
+            allowed_model_providers: _,
             model_providers: _,
             check_for_update_on_startup: _,
             allow_login_shell: _,
@@ -1441,6 +1554,7 @@ impl ConfigRequirementsWithSources {
             allow_managed_hooks_only: _,
             allow_browser_and_computer_use: _,
             allow_appshots: _,
+            allow_local: _,
             allow_remote_control: _,
             computer_use: _,
             browser_use: _,
@@ -1500,6 +1614,7 @@ impl ConfigRequirementsWithSources {
                 log_dir,
                 model_catalog_json,
                 model_provider,
+                allowed_model_providers,
                 model_providers,
                 check_for_update_on_startup,
                 allow_login_shell,
@@ -1513,6 +1628,7 @@ impl ConfigRequirementsWithSources {
                 allow_managed_hooks_only,
                 allow_browser_and_computer_use,
                 allow_appshots,
+                allow_local,
                 allow_remote_control,
                 computer_use,
                 browser_use,
@@ -1586,6 +1702,7 @@ impl ConfigRequirementsWithSources {
     /// network field when selecting an executor policy, including on resume.
     pub fn into_toml(self) -> ConfigRequirementsToml {
         let ConfigRequirementsWithSources {
+            gateway_enrolled: _,
             config_server,
             allowed_login_methods,
             allowed_chatgpt_workspaces,
@@ -1596,6 +1713,7 @@ impl ConfigRequirementsWithSources {
             log_dir,
             model_catalog_json,
             model_provider,
+            allowed_model_providers,
             model_providers,
             check_for_update_on_startup,
             allow_login_shell,
@@ -1609,6 +1727,7 @@ impl ConfigRequirementsWithSources {
             allow_managed_hooks_only,
             allow_browser_and_computer_use,
             allow_appshots,
+            allow_local,
             allow_remote_control,
             computer_use,
             browser_use,
@@ -1645,6 +1764,7 @@ impl ConfigRequirementsWithSources {
                 .cloned()
         });
         ConfigRequirementsToml {
+            gateway: None,
             config_server: config_server.map(|sourced| sourced.value),
             allowed_login_methods: allowed_login_methods.map(|sourced| sourced.value),
             allowed_chatgpt_workspaces: allowed_chatgpt_workspaces.map(|sourced| sourced.value),
@@ -1656,6 +1776,7 @@ impl ConfigRequirementsWithSources {
             log_dir: log_dir.map(|sourced| sourced.value),
             model_catalog_json: model_catalog_json.map(|sourced| sourced.value),
             model_provider: model_provider.map(|sourced| sourced.value),
+            allowed_model_providers: allowed_model_providers.map(|sourced| sourced.value),
             model_providers: model_providers.map(|sourced| sourced.value),
             check_for_update_on_startup: check_for_update_on_startup.map(|sourced| sourced.value),
             allow_login_shell: allow_login_shell.map(|sourced| sourced.value),
@@ -1671,6 +1792,7 @@ impl ConfigRequirementsWithSources {
             allow_browser_and_computer_use: allow_browser_and_computer_use
                 .map(|sourced| sourced.value),
             allow_appshots: allow_appshots.map(|sourced| sourced.value),
+            allow_local: allow_local.map(|sourced| sourced.value),
             allow_remote_control: allow_remote_control.map(|sourced| sourced.value),
             computer_use: computer_use.map(|sourced| sourced.value),
             browser_use: browser_use.map(|sourced| sourced.value),
@@ -1728,6 +1850,20 @@ pub enum SandboxModeRequirement {
     ExternalSandbox,
 }
 
+impl SandboxModeRequirement {
+    pub fn for_allowlist(profile: &PermissionProfile) -> Self {
+        if let PermissionProfile::Managed {
+            file_system: ManagedFileSystemPermissions::Restricted { entries, .. },
+            ..
+        } = profile
+            && grants_root_write(entries)
+        {
+            return Self::DangerFullAccess;
+        }
+        sandbox_mode_requirement_for_permission_profile(profile)
+    }
+}
+
 impl From<SandboxMode> for SandboxModeRequirement {
     fn from(mode: SandboxMode) -> Self {
         match mode {
@@ -1739,9 +1875,20 @@ impl From<SandboxMode> for SandboxModeRequirement {
 }
 
 impl ConfigRequirementsToml {
+    /// Remove both representations of the command network policy.
+    pub fn clear_network(&mut self) {
+        self.network = None;
+        PermissionsRequirementsToml::take_network(&mut self.permissions);
+    }
+
+    /// Apply the default only after the requirements layers have been merged.
+    pub fn local_allowed(&self) -> bool {
+        self.allow_local.unwrap_or(true)
+    }
+
     /// Whether local administration requires a remotely delivered managed bundle.
     pub fn requires_remote_config(&self) -> bool {
-        self.config_server.is_some()
+        self.config_server.is_some() || self.gateway.is_some()
     }
 
     pub fn apply_remote_sandbox_config(&mut self, hostname: Option<&str>) {
@@ -1761,7 +1908,8 @@ impl ConfigRequirementsToml {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.config_server.is_none()
+        self.gateway.is_none()
+            && self.config_server.is_none()
             && self.allowed_login_methods.is_none()
             && self.allowed_chatgpt_workspaces.is_none()
             && self.cli_auth_credentials_store.is_none()
@@ -1771,6 +1919,7 @@ impl ConfigRequirementsToml {
             && self.log_dir.is_none()
             && self.model_catalog_json.is_none()
             && self.model_provider.is_none()
+            && self.allowed_model_providers.is_none()
             && self.model_providers.as_ref().is_none_or(HashMap::is_empty)
             && self.check_for_update_on_startup.is_none()
             && self.allow_login_shell.is_none()
@@ -1788,6 +1937,7 @@ impl ConfigRequirementsToml {
             && self.allow_managed_hooks_only.is_none()
             && self.allow_browser_and_computer_use.is_none()
             && self.allow_appshots.is_none()
+            && self.allow_local.is_none()
             && self.allow_remote_control.is_none()
             && self
                 .computer_use
@@ -1888,9 +2038,6 @@ impl ConfigRequirementsToml {
         }
         apply_exact!(model_catalog_json);
         apply_exact!(model_provider);
-        if let Some(providers) = &self.model_providers {
-            config.model_providers.extend(providers.clone());
-        }
         apply_exact!(check_for_update_on_startup);
         apply_exact!(allow_login_shell);
 
@@ -1922,6 +2069,14 @@ impl ConfigRequirementsToml {
         {
             return Some(field);
         }
+        if self.allowed_model_providers.is_some()
+            && (config_paths_overlap(segments, &["model_providers"])
+                || config_paths_overlap(segments, &["openai_base_url"])
+                || (self.manages_chatgpt_route()
+                    && config_paths_overlap(segments, &["chatgpt_base_url"])))
+        {
+            return Some("allowed_model_providers");
+        }
         if self.model_providers.as_ref().is_some_and(|providers| {
             providers
                 .keys()
@@ -1930,7 +2085,7 @@ impl ConfigRequirementsToml {
             return Some("model_providers");
         }
         let otel = self.otel.as_ref();
-        let managed_fields: [(bool, &[&str], &'static str); 18] = [
+        let managed_fields: [(bool, &[&str], &'static str); 20] = [
             (
                 self.model_provider.is_some(),
                 &["model_provider"],
@@ -1975,6 +2130,16 @@ impl ConfigRequirementsToml {
                 otel.is_some_and(|otel| otel.tool_result.is_some()),
                 &["otel", "tool_result"],
                 "otel.tool_result",
+            ),
+            (
+                otel.is_some_and(|otel| otel.headers_helper.is_some()),
+                &["otel", "headers_helper"],
+                "otel.headers_helper",
+            ),
+            (
+                otel.is_some_and(|otel| otel.headers_helper_refresh_interval_ms.is_some()),
+                &["otel", "headers_helper_refresh_interval_ms"],
+                "otel.headers_helper_refresh_interval_ms",
             ),
             (
                 otel.is_some_and(|otel| otel.log_user_prompt.is_some()),
@@ -2052,6 +2217,9 @@ macro_rules! otel_merge_functions {
                 );
                 contributed = true;
             }
+            if let Some(merged) = requirements {
+                merged.managed_helper_targets.merge_layer(higher_priority);
+            }
             contributed
         }
 
@@ -2076,6 +2244,8 @@ macro_rules! otel_merge_functions {
 }
 
 otel_merge_functions!(
+    headers_helper,
+    headers_helper_refresh_interval_ms,
     tool_result,
     log_sse_deltas,
     log_user_prompt,
@@ -2187,6 +2357,7 @@ impl TryFrom<ConfigRequirementsWithSources> for ConfigRequirements {
         // defaults also remain there because they are initialization values;
         // model-specific auto-review requirements are runtime constraints.
         let ConfigRequirementsWithSources {
+            gateway_enrolled,
             config_server: _,
             allowed_login_methods,
             allowed_chatgpt_workspaces,
@@ -2197,6 +2368,7 @@ impl TryFrom<ConfigRequirementsWithSources> for ConfigRequirements {
             log_dir,
             model_catalog_json,
             model_provider,
+            allowed_model_providers,
             model_providers,
             check_for_update_on_startup,
             allow_login_shell,
@@ -2210,6 +2382,7 @@ impl TryFrom<ConfigRequirementsWithSources> for ConfigRequirements {
             allow_managed_hooks_only,
             allow_browser_and_computer_use: _,
             allow_appshots,
+            allow_local,
             allow_remote_control,
             computer_use,
             browser_use: _,
@@ -2359,7 +2532,7 @@ impl TryFrom<ConfigRequirementsWithSources> for ConfigRequirements {
 
                 let requirement_source_for_error = requirement_source.clone();
                 let constrained = Constrained::new(default_permission_profile, move |candidate| {
-                    let mode = sandbox_mode_requirement_for_permission_profile(candidate);
+                    let mode = SandboxModeRequirement::for_allowlist(candidate);
                     if modes.contains(&mode) {
                         Ok(())
                     } else {
@@ -2585,6 +2758,7 @@ impl TryFrom<ConfigRequirementsWithSources> for ConfigRequirements {
         let guardian_policy_config_source = guardian_policy_config.map(|sourced| sourced.source);
         let guardian_extra_policy_source = guardian_extra_policy.map(|sourced| sourced.source);
         Ok(ConfigRequirements {
+            gateway_enrolled,
             allowed_login_methods,
             allowed_chatgpt_workspaces,
             cli_auth_credentials_store,
@@ -2594,6 +2768,7 @@ impl TryFrom<ConfigRequirementsWithSources> for ConfigRequirements {
             log_dir,
             model_catalog_json,
             model_provider,
+            allowed_model_providers,
             model_providers,
             check_for_update_on_startup,
             allow_login_shell,
@@ -2606,6 +2781,7 @@ impl TryFrom<ConfigRequirementsWithSources> for ConfigRequirements {
             web_search_mode,
             allow_managed_hooks_only,
             allow_appshots,
+            allow_local,
             allow_remote_control,
             computer_use,
             feature_requirements,

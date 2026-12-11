@@ -7,6 +7,7 @@ use super::ResolvedCommand;
 use super::get_command;
 use crate::exec::DEFAULT_EXEC_COMMAND_TIMEOUT_MS;
 use crate::function_tool::FunctionCallError;
+use crate::guardian::routes_approval_policy_to_guardian;
 use crate::sandboxing::SandboxPermissions;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
@@ -21,6 +22,8 @@ use crate::tools::handlers::parse_arguments_with_base_path;
 use crate::tools::handlers::resolve_sandbox_permissions;
 use crate::tools::sandboxing::ApprovalAction;
 use crate::tools::sandboxing::ExecApprovalRequirement;
+use crate::tools::sandboxing::default_exec_approval_requirement;
+use crate::tools::sandboxing::ensure_executor_can_escalate_with_denied_reads;
 use crate::windows_sandbox::windows_sandbox_level_for_legacy_checks;
 use codex_features::Feature;
 use codex_sandboxing::SandboxManager;
@@ -91,7 +94,9 @@ impl<'a> ParsedExecCommand<'a> {
                     turn_environment.config().windows_sandbox_type,
                     turn_environment.config().windows_sandbox_level,
                 ),
-                step.turn.network.is_some(),
+                step.turn
+                    .network_for(turn_environment.permission_profile())
+                    .is_some(),
             ) != SandboxType::None;
         // `to_abs_path()` alone cannot identify foreign drive paths: `file:///C:/repo` is
         // representable as `/C:/repo` on POSIX. Require the inferred convention to match too.

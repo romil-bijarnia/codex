@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+#[cfg(windows)]
 use std::path::Path;
 use std::sync::Arc;
 
@@ -6,25 +7,24 @@ use crate::process_telemetry::ProcessTelemetry;
 use codex_exec_server_protocol::JSONRPCErrorError;
 use codex_exec_server_protocol::ProcessStartErrorData;
 use codex_file_system::WindowsSandboxSelection;
-use codex_network_proxy::CHILD_ONLY_CA_ENV_KEYS;
-use codex_network_proxy::CUSTOM_CA_ENV_KEYS;
-use codex_network_proxy::CredentialMaskingFailureMode;
-use codex_network_proxy::ManagedNetworkSandboxContext;
-use codex_network_proxy::ManagedProxyRouting;
+use codex_network_proxy::ManagedProxyLaunch;
 use codex_network_proxy::NetworkPolicyAuditObserver;
 use codex_network_proxy::NetworkPolicyDecider;
 use codex_network_proxy::NetworkProxy;
 use codex_network_proxy::NetworkProxyHandle;
 use codex_network_proxy::NetworkProxyState;
+use codex_network_proxy::PreparedNetworkRoute;
 use codex_network_proxy::RemoteCredentialBrokerCache;
-use codex_network_proxy::is_managed_mitm_ca_trust_bundle_path;
+use codex_network_proxy::ShellStartupCredentials;
 use codex_sandboxing::SandboxCommand;
+use codex_sandboxing::SandboxExecutables;
 use codex_sandboxing::SandboxManager;
+use codex_sandboxing::SandboxNetwork;
 use codex_sandboxing::SandboxTransformRequest;
 use codex_sandboxing::WrappedSandboxCommand;
+use codex_sandboxing::executor_managed_proxy_routing;
 #[cfg(windows)]
 use codex_shell_command::shell_detect::fallback_powershell_shell_for_windows_sandbox;
-use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
 
 #[cfg(unix)]
@@ -35,21 +35,7 @@ use crate::protocol::ExecParams;
 use crate::rpc::internal_error;
 use crate::rpc::invalid_params;
 use crate::sandbox_selection::sandbox_selection;
-
-const CREDENTIAL_MASKING_FAILURE_MODE: CredentialMaskingFailureMode =
-    CredentialMaskingFailureMode::Warn;
-
-pub(crate) fn supports_credential_snapshot(params: &ExecParams) -> bool {
-    cfg!(any(target_os = "linux", target_os = "macos"))
-        && params.arg0.is_none()
-        && params.shell_snapshot.as_ref().is_some_and(|snapshot| {
-            snapshot.shell.name == "zsh"
-                && matches!(params.argv.as_slice(), [program, flag, _]
-                    if program == &snapshot.shell.path
-                        && flag == "-lc"
-                        && Path::new(program).file_name().is_some_and(|name| name == "zsh"))
-        })
-}
+use crate::sandbox_selection::windows_sandbox_backend;
 
 #[tracing::instrument(
     name = "codex.exec_server.process_prepare_sandbox",
@@ -113,28 +99,6 @@ pub(crate) async fn prepare_exec_request_with_telemetry(
             "sandbox runtime paths are not configured".to_string(),
         ))
     })?;
-    let mut runtime_readable_paths = Vec::new();
-    if cfg!(target_os = "linux") || (cfg!(unix) && params.arg0.is_some()) {
-        runtime_readable_paths.push(runtime_paths.codex_self_exe.clone());
-    }
-    if cfg!(target_os = "linux") {
-        runtime_readable_paths.extend(runtime_paths.codex_linux_sandbox_exe.iter().cloned());
-    }
-    let managed_mitm_ca_trust_bundle_path = if managed_network.is_some() {
-        CUSTOM_CA_ENV_KEYS
-            .into_iter()
-            .chain(CHILD_ONLY_CA_ENV_KEYS)
-            .find_map(|key| {
-                let path = env.get(key)?;
-                if !is_managed_mitm_ca_trust_bundle_path(path) {
-                    return None;
-                }
-                AbsolutePathBuf::from_absolute_path(path).ok()
-            })
-    } else {
-        None
-    };
-    runtime_readable_paths.extend(managed_mitm_ca_trust_bundle_path);
     let sandbox_manager = SandboxManager::new()
         .with_linux_sandbox_pid_namespace(runtime_paths.linux_sandbox_pid_namespace)
         .with_linux_sandbox_transparent_tcp(runtime_paths.linux_sandbox_transparent_tcp);
@@ -199,16 +163,17 @@ pub(crate) async fn prepare_exec_request_with_telemetry(
             },
             permissions: &sandbox_context.permissions,
             workspace_roots: Some(&sandbox_context.workspace_roots),
-            runtime_readable_paths: Some(&runtime_readable_paths),
             selection,
-            enforce_managed_network,
-            environment_id: None,
-            network: proxy_handle.as_ref().and_then(NetworkProxyHandle::proxy),
+            network: SandboxNetwork::new(
+                enforce_managed_network,
+                proxy_handle.as_ref().and_then(NetworkProxyHandle::proxy),
+                /*environment_id*/ None,
+            ),
             sandbox_policy_cwd: &sandbox_context.cwd,
-            sandbox_exe: if cfg!(windows) {
-                Some(runtime_paths.codex_self_exe.as_path())
-            } else {
-                runtime_paths.codex_linux_sandbox_exe.as_deref()
+            executables: SandboxExecutables::Executor {
+                codex: &runtime_paths.codex_self_exe,
+                linux_sandbox: runtime_paths.codex_linux_sandbox_exe.as_ref(),
+                arg0: params.arg0.as_deref(),
             },
             use_legacy_landlock: sandbox_context.use_legacy_landlock,
             windows_sandbox_level,
@@ -234,7 +199,7 @@ async fn prepare_managed_network(
 ) -> Result<
     (
         HashMap<String, String>,
-        Option<ManagedNetworkSandboxContext>,
+        Option<PreparedNetworkRoute>,
         Option<NetworkProxyHandle>,
     ),
     JSONRPCErrorError,
@@ -247,32 +212,26 @@ async fn prepare_managed_network(
                 "a mandatory TCP upstream requires an executor-local managed proxy".to_string(),
             ));
         }
-        Ok((env, params.managed_network.clone(), None))
+        let route = params
+            .managed_network
+            .clone()
+            .map(PreparedNetworkRoute::from_portable_context);
+        Ok((env, route, None))
     };
     let Some(launch) = &params.network_proxy else {
         return without_executor_proxy(env);
     };
-    #[cfg(windows)]
-    let routing = match params
-        .sandbox
-        .as_ref()
-        .map(|sandbox| sandbox.windows_sandbox_selection)
-    {
-        None => {
-            // Native Windows commands have no sandbox token SID for shared ingress.
-            let mut native_env = env;
-            codex_network_proxy::strip_managed_proxy_env(&mut native_env);
-            return without_executor_proxy(native_env);
-        }
-        Some(WindowsSandboxSelection::Mxc) => ManagedProxyRouting::DedicatedListeners,
-        Some(
-            WindowsSandboxSelection::Disabled
-            | WindowsSandboxSelection::RestrictedToken
-            | WindowsSandboxSelection::Elevated,
-        ) => ManagedProxyRouting::SharedIngress,
+    let routing = executor_managed_proxy_routing(
+        params
+            .sandbox
+            .as_ref()
+            .map(|sandbox| windows_sandbox_backend(sandbox.windows_sandbox_selection)),
+    );
+    let Some(routing) = routing else {
+        let mut native_env = env;
+        codex_network_proxy::strip_managed_proxy_env(&mut native_env);
+        return without_executor_proxy(native_env);
     };
-    #[cfg(not(windows))]
-    let routing = ManagedProxyRouting::SharedIngress;
     let mut state = NetworkProxyState::from_remote_launch_config(
         launch.clone(),
         codex_utils_path_uri::Platform::native(),
@@ -313,43 +272,38 @@ async fn prepare_managed_network(
             }),
     });
     let (proxy, handle) = NetworkProxy::start_managed(
-        state,
+        ManagedProxyLaunch::from(state),
         routing,
         network_policy_decider,
         /*blocked_request_observer*/ None,
     )
     .await
     .map_err(|err| internal_error(err.to_string()))?;
-    let supported_shell = matches!(params.argv.as_slice(), [program, flag, _]
-        if Path::new(program).file_name().is_some_and(|name| name == "bash") && flag == "-c")
-        && !["BASH_ENV", "ENV", "SSH_CLIENT", "SSH2_CLIENT"]
-            .iter()
-            .any(|key| env.contains_key(*key));
+    let credentials = credential_masking.then(|| {
+        ShellStartupCredentials::for_command(
+            &params.argv,
+            params.arg0.as_deref(),
+            params
+                .shell_snapshot
+                .as_ref()
+                .map(|snapshot| (snapshot.shell.name.as_str(), snapshot.shell.path.as_str())),
+            &env,
+        )
+    });
     let mut prepared = proxy
         .prepare_for_optional_environment(env, /*environment_id*/ None)
         .map_err(|err| {
             internal_error(format!("failed to prepare executor network proxy: {err}"))
         })?;
-    if credential_masking {
-        if supports_credential_snapshot(params) {
-            // Requested snapshots trust startup profiles before masking their captured state.
-            proxy.restore_and_disable_brokered_credentials(&mut prepared.env, &mut []);
-        } else if cfg!(any(target_os = "linux", target_os = "macos"))
-            && supported_shell
-            && params.arg0.is_none()
-            && params.shell_snapshot.is_none()
-        {
-            proxy
-                .handle_unmasked_credentials(&mut prepared.env, CREDENTIAL_MASKING_FAILURE_MODE)
-                .map_err(|err| invalid_params(err.to_string()))?;
-        } else {
+    if let Some(credentials) = credentials {
+        if matches!(credentials, ShellStartupCredentials::UnmaskedCommand) {
             tracing::warn!(
                 "Credential masking is unavailable for this shell startup; preserving shell profiles and snapshots and running with unmasked credentials."
             );
-            // Restore this child's environment without disabling translation of placeholders
-            // issued to earlier commands in the same environment.
-            proxy.restore_and_disable_brokered_credentials(&mut prepared.env, &mut []);
         }
+        credentials
+            .apply(&proxy, &mut prepared.env)
+            .map_err(|err| invalid_params(err.to_string()))?;
     }
     Ok((prepared.env, Some(prepared.sandbox_context), Some(handle)))
 }
