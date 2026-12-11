@@ -154,12 +154,8 @@ pub(super) async fn sampler_config(
                 )
             });
     let luna_compaction_hash = luna_model.and_then(|model| model.comp_hash.clone());
-    #[expect(clippy::expect_used, reason = "Required thread startup invariant")]
-    let auth = input
-        .thread_store
-        .get::<codex_model_provider::ProviderAuthContext>()
-        .expect("Core installs provider auth before starting Guardian");
-    LunaSamplerConfig {
+    Ok(LunaSamplerConfig {
+        quote_guardian_replies: input.config.guardian_quotes_subagent_replies(&provider_id),
         inherit_parent_cyber_access_program,
         workspace_routing: input
             .thread_store

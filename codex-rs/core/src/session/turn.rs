@@ -2213,10 +2213,10 @@ async fn run_sampling_request(
                 .or_cancel(&cancellation_token)
                 .await?;
             if wait.is_err() || preempt.is_cancelled() {
-                return Ok((
+                return Ok(Some((
                     SamplingRequestResult::preempted(/*mailbox_preempted*/ false),
                     Vec::new(),
-                ));
+                )));
             }
         }
         turn_context
@@ -2476,7 +2476,7 @@ async fn run_sampling_request(
         // Recover typed errors (including filter guidance) before handing queued mail back
         // to the turn loop. Terminal errors and exhausted retries must still propagate.
         if preempt.is_cancelled() || (draining_for_mailbox && matches!(retry, Ok(Ok(())))) {
-            return Ok((
+            return Ok(Some((
                 SamplingRequestResult::preempted(draining_for_mailbox),
                 notify_messages,
             )));
@@ -2629,6 +2629,7 @@ impl SamplingRequestResult {
     fn preempted(mailbox_preempted: bool) -> Self {
         Self {
             needs_follow_up: true,
+            worker_self_stop: false,
             mailbox_preempted,
             last_agent_message: AssistantMessages::default(),
         }
