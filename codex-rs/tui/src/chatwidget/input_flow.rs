@@ -107,8 +107,10 @@ impl ChatWidget {
         let follow_transcript = match &input_result {
             // Opening settings is not a request to leave the current reading anchor.
             // Inline commands still follow so their output (including usage errors) is visible.
+            InputResult::Command(SlashCommand::Goal) if self.persistent_mode_available() => false,
             InputResult::Command(
                 SlashCommand::Model
+                | SlashCommand::Persistent
                 | SlashCommand::Presets
                 | SlashCommand::Keymap
                 | SlashCommand::Memories
@@ -177,7 +179,12 @@ impl ChatWidget {
                 action,
                 pending_pastes,
             } => {
-                let user_message = self.user_message_from_submission(text, text_elements);
+                // Queue just the settings command. Images belong to the next draft.
+                let user_message = if action == QueuedInputAction::PersistentCommand {
+                    UserMessage::from(text)
+                } else {
+                    self.user_message_from_submission(text, text_elements)
+                };
                 if self.queue_user_message_with_options(user_message, action, pending_pastes) {
                     self.app_event_tx.send(AppEvent::FollowTranscript);
                 }
@@ -332,8 +339,11 @@ impl ChatWidget {
             && !self.is_user_turn_pending_or_running()
             && !self.input_queue.submissions_paused()
             && !self.input_queue.rate_limit_recovery_pending;
-        if action != QueuedInputAction::ParseSlash {
-            self.dismiss_empty_state();
+        if !matches!(
+            action,
+            QueuedInputAction::ParseSlash | QueuedInputAction::PersistentCommand
+        ) {
+            self.dismiss_turn_welcome(/*replay_kind*/ None);
         }
         if !should_run_now || action != QueuedInputAction::Plain {
             let queued_slash_prompt = action == QueuedInputAction::ParseSlash
@@ -555,7 +565,7 @@ impl ChatWidget {
                     }
                     break;
                 }
-                QueuedInputAction::ParseSlash => {
+                QueuedInputAction::ParseSlash | QueuedInputAction::PersistentCommand => {
                     self.dismiss_getting_started();
                     let drain = self.submit_queued_slash_prompt(queued_message);
                     if drain == QueueDrain::Stop {
@@ -600,6 +610,8 @@ impl ChatWidget {
             self.input_queue.recovered_answers = false;
         }
         let has_queued = self.has_queued_follow_up_messages();
+        self.input_queue.recovered_queue &=
+            has_queued || !self.input_queue.pending_steers.is_empty();
         if let Some(questions) = &mut self.bottom_pane.questions {
             questions.has_queued_messages = has_queued;
         }
