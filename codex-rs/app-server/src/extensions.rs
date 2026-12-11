@@ -123,7 +123,7 @@ pub(crate) fn thread_extensions(
         codex_guardian_v3::install(
             &mut builder,
             thread_manager.clone(),
-            config.sqlite_config().clone(),
+            config,
             move |root| {
                 codex_agent_message_board_host::local_board_host(board_manager.clone(), root)
             },

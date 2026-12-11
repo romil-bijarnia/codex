@@ -277,7 +277,8 @@ pub(crate) async fn handle_mcp_tool_call(
                 .unwrap_or_else(|| JsonValue::Object(serde_json::Map::new())),
         });
     };
-    let requested_reviewer = sess.mcp_requested_reviewer(&step_context.settings).await;
+    // The personal harness keeps local MCP approvals with the user reviewer.
+    let requested_reviewer = ApprovalsReviewer::User;
     let approval_context = sess.register_mcp_tool_approval_metadata(
         call_id,
         prepared_call.server_key(),

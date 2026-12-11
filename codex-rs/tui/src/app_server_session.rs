@@ -1563,7 +1563,9 @@ impl AppServerSession {
             ForkPresentation::ExternalProcess,
             selected_profile,
             ForkPermissionMode::InheritSaved,
-            ForkConfigSource::Session,
+            ForkConfigSource::Session {
+                workspace_roots: None,
+            },
         )
         .await
     }
@@ -1931,30 +1933,30 @@ impl AppServerSession {
         self.thread_params_mode = mode;
     }
 
-    fn session_config_with_effective_service_tier(&self, config: &Config) -> Config {
-        let Some(model) = config.model.as_deref().or(self.default_model.as_deref()) else {
-            return config.clone();
-        };
-        let local_settings = LocalSettings::from(config);
-        let mut session_config = config.clone();
-        match service_tier_resolution::service_tier_update_for_core(
-            config,
-            &local_settings.notices,
-            model,
-            &self.available_models,
-        ) {
-            Some(Some(service_tier)) => {
-                session_config.service_tier = Some(service_tier);
-                session_config.notices.fast_default_opt_out = None;
-            }
-            Some(None) => {
-                session_config.service_tier = Some(SERVICE_TIER_DEFAULT_REQUEST_VALUE.to_string());
-                session_config.notices.fast_default_opt_out = None;
-            }
-            None => {
-                session_config.service_tier = None;
-                session_config.notices.fast_default_opt_out = None;
-            }
+    fn request_service_tier(
+        &self,
+        tier: Option<&str>,
+        model: Option<&str>,
+        features: &codex_features::Features,
+        local_settings: &LocalSettings,
+    ) -> Option<Option<String>> {
+        if tier == Some(codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE) {
+            return Some(tier.map(str::to_owned));
+        }
+        let opt_out = local_settings.notices.fast_default_opt_out;
+        match model {
+            Some(model) => service_tier_resolution::service_tier_update_for_core(
+                tier,
+                opt_out,
+                features,
+                model,
+                &self.available_models,
+            ),
+            None => service_tier_resolution::launch_service_tier(
+                tier.map(|tier| Some(tier.to_owned())),
+                opt_out,
+                features,
+            ),
         }
     }
 

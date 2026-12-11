@@ -11,6 +11,22 @@ struct DaybreakReturnSelection {
 }
 
 impl App {
+    pub(super) fn daybreak_program_for_turn(
+        &self,
+        thread_id: ThreadId,
+        model: &str,
+    ) -> Result<Option<CyberAccessProgram>, String> {
+        let enabled = self.chat_widget.daybreak_enabled
+            && !self.chat_widget.side_conversation_active()
+            && !self.threads.side_threads.contains_key(&thread_id);
+        crate::daybreak::program_for_turn(
+            self.chat_widget.model_catalog().models(),
+            model,
+            self.chat_widget.daybreak_account_eligible(),
+            enabled,
+        )
+    }
+
     fn daybreak_return_path(&self, thread_id: ThreadId) -> std::path::PathBuf {
         self.config
             .codex_home
@@ -103,7 +119,7 @@ impl App {
                 effort: self.chat_widget.effective_reasoning_effort().or_else(|| {
                     self.chat_widget
                         .model_catalog()
-                        .models
+                        .models()
                         .iter()
                         .find(|model| model.model == self.chat_widget.current_model())
                         .map(|model| model.default_reasoning_effort.clone())
@@ -121,19 +137,24 @@ impl App {
             }
         };
         if enabled {
-            let supported = self.chat_widget.model_catalog().models.iter().any(|model| {
-                model.model == "gpt-6-sol"
-                    && model
-                        .available_access_programs
-                        .as_ref()
-                        .is_some_and(|programs| {
-                            programs.cyber.contains(&CyberAccessProgram::DaybreakBlue)
-                        })
-                    && model
-                        .supported_reasoning_efforts
-                        .iter()
-                        .any(|option| option.effort == ReasoningEffort::XHigh)
-            });
+            let supported = self
+                .chat_widget
+                .model_catalog()
+                .models()
+                .iter()
+                .any(|model| {
+                    model.model == "gpt-6-sol"
+                        && model
+                            .available_access_programs
+                            .as_ref()
+                            .is_some_and(|programs| {
+                                programs.cyber.contains(&CyberAccessProgram::DaybreakBlue)
+                            })
+                        && model
+                            .supported_reasoning_efforts
+                            .iter()
+                            .any(|option| option.effort == ReasoningEffort::XHigh)
+                });
             if !supported || self.chat_widget.restrict_model_picker_to_luna_reserve() {
                 self.chat_widget.add_error_message(
                     "Daybreak defaults require GPT-6-Sol with Daybreak Blue and Extra high reasoning, but that combination is unavailable. Your model and Daybreak setting were not changed.".into(),
@@ -218,7 +239,7 @@ impl App {
         thread_id: ThreadId,
         enabled: bool,
     ) -> bool {
-        if self.active_thread_id != Some(thread_id) {
+        if self.active_thread_id() != Some(thread_id) {
             return false;
         }
         match app_server

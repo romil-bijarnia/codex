@@ -42,6 +42,43 @@ use unicode_segmentation::UnicodeSegmentation;
 #[path = "native_file.rs"]
 mod native_file;
 
+async fn load_model_document(
+    read: impl Future<Output = Result<Vec<u8>>>,
+    canceled: oneshot::Receiver<()>,
+    path: &PathUri,
+    location: Option<SourceLocation>,
+) -> Result<DocumentContent> {
+    let bytes = tokio::select! {
+        biased;
+        _ = canceled => return Err(eyre!("Preview closed")),
+        result = read => result?,
+    };
+    // Dropping a blocking decoder's handle leaves it running. Keep the preview slot until it exits.
+    decode_document(bytes, path, location).await
+}
+
+async fn decode_document(
+    bytes: Vec<u8>,
+    path: &PathUri,
+    location: Option<SourceLocation>,
+) -> Result<DocumentContent> {
+    if !(FileLink {
+        path: path.inferred_native_path_string(),
+        location,
+    })
+    .is_image()
+    {
+        return AppServerSession::preview_text(bytes).map(DocumentContent::Text);
+    }
+    tokio::task::spawn_blocking(move || match SidebarImage::decode(&bytes) {
+        Ok(image) => Ok(DocumentContent::Image(Box::new(image))),
+        Err(image_error) => AppServerSession::preview_text(bytes)
+            .map(DocumentContent::Text)
+            .map_err(|_| image_error),
+    })
+    .await?
+}
+
 #[derive(Debug)]
 struct FileCell {
     source: String,
@@ -787,9 +824,11 @@ impl App {
         // The resolver has identified the thread's host. Never interpret a remote
         // app-server path as a path on the user's desktop.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if native_file::is_local_file(server.thread_params_mode(), &path) {
-            // A late or unfocused response must never launch a desktop application.
-            if focus {
+        if matches!(origin, DocumentOrigin::User { .. })
+            && native_file::is_local_file(server.thread_params_mode(), &path)
+        {
+            // A model snapshot or late, unfocused response must not launch a desktop app.
+            if matches!(origin, DocumentOrigin::User { focus: true }) {
                 if self.config.active_project.is_trusted() {
                     let tx = self.app_event_tx.clone();
                     tokio::spawn(async move {
@@ -808,8 +847,9 @@ impl App {
                     );
                 }
             }
-            return Ok(());
+            return None;
         }
+        let tx = self.app_event_tx.clone();
         let existing = self.sidebar().and_then(|pane| {
             pane.documents
                 .iter()

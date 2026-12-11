@@ -849,9 +849,17 @@ impl ChatWidget {
             StatusLineItem::Permissions => Some(if self.el2_control_is_active() {
                 crate::el2_control::LABEL.to_string()
             } else {
-                permissions_display(&self.config)
+                self.confirmed_permissions
+                    .as_deref()
+                    .map(permissions_display)
+                    .unwrap_or_else(|| "Permissions unknown".into())
             }),
-            StatusLineItem::ApprovalMode => Some(approval_mode_display(&self.config)),
+            StatusLineItem::ApprovalMode => Some(
+                self.confirmed_permissions
+                    .as_deref()
+                    .map(ConfirmedPermissions::approval_label)
+                    .unwrap_or_else(|| "Approval mode unknown".into()),
+            ),
             StatusLineItem::UsedTokens => {
                 let usage = self.status_line_total_usage();
                 let total = usage.blended_total();

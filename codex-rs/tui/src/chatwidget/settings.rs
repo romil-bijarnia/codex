@@ -375,7 +375,7 @@ impl ChatWidget {
     pub(crate) fn set_model(&mut self, model: &str) {
         let disable_daybreak = self.daybreak_enabled
             && crate::daybreak::program_for_turn(
-                &self.model_catalog.models,
+                self.model_catalog.models(),
                 model,
                 self.daybreak_account_eligible(),
                 /*enabled*/ true,

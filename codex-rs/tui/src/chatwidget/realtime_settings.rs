@@ -52,18 +52,9 @@ impl ChatWidget {
         });
     }
 
-    pub(crate) fn open_realtime_voices(
-        &mut self,
-        current: Option<RealtimeVoice>,
-        voices: RealtimeVoicesList,
-    ) {
-        // Prefer the complete V3 catalog, retaining older servers' V1 fallback.
-        let available = if voices.v3.is_empty() {
-            voices.v1
-        } else {
-            voices.v3
-        };
-        let mut items: Vec<SelectionItem> = available
+    pub(crate) fn open_realtime_voices(&mut self, settings: AccountVoiceSettingsReadResponse) {
+        let mut items: Vec<SelectionItem> = settings
+            .voices
             .into_iter()
             .map(|voice| SelectionItem {
                 name: voice.name.clone(),

@@ -2085,7 +2085,7 @@ impl Session {
                 )
                 .or_else(|| ephemeral_fork_source.map(|source| source.to_string())),
                 tx_event.clone(),
-                codex_responses_headers,
+                &thread_extension_data,
                 required_cyber_access_programs,
             );
             // Once tracing starts, startup cleanup must own the session before the next await.

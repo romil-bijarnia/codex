@@ -59,10 +59,6 @@ impl Session {
             return ConfigRefreshOutcome::Rejected;
         }
         let configuration = &state.session_configuration;
-        let was_blocked = configuration
-            .step_settings
-            .validate(&configuration.step_settings_constraints(&configuration.environments))
-            .is_err();
         let model = (!configuration.trusted_guardian_reviewer)
             .then_some(configuration.step_settings.collaboration_mode.model());
         let requested = config
@@ -99,21 +95,12 @@ impl Session {
         }
         state.session_configuration.original_config_do_not_use = config;
         let configuration = &state.session_configuration;
-        let validation = resolved.and_then(|_| {
-            configuration
-                .step_settings
-                .validate(&configuration.step_settings_constraints(&configuration.environments))
-        });
-        // The reviewer change is published even if the new policy blocks the current model.
+        // Publish the retained reviewer without reintroducing model-specific
+        // Guardian requirements removed by the personal harness.
         let new_config =
             notify_contributors.then(|| Self::build_effective_session_config(configuration));
-        let outcome = match validation {
-            Ok(()) => {
-                if was_blocked && !state.shutting_down {
-                    self.input_queue.pending_work_wake.notify_one();
-                }
-                ConfigRefreshOutcome::Published
-            }
+        let outcome = match resolved {
+            Ok(_) => ConfigRefreshOutcome::Published,
             Err(error) => {
                 warn!(%error, "Guardian policy blocks the current model");
                 ConfigRefreshOutcome::Rejected

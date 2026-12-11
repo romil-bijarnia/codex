@@ -3,6 +3,7 @@
 use super::App;
 use crate::app_command::AppCommand;
 use crate::app_server_session::AppServerSession;
+use crate::backend_id::ThreadKey;
 use crate::session_state::ThreadSessionState;
 use codex_app_server_protocol::ApprovalsReviewer as AppServerApprovalsReviewer;
 use codex_app_server_protocol::ThreadSettings;
@@ -38,7 +39,7 @@ impl App {
         &self,
         model: String,
     ) -> Option<ThreadSettingsUpdateParams> {
-        let thread_id = self.active_thread_id?;
+        let thread_id = self.active_thread_id()?;
         Some(ThreadSettingsUpdateParams {
             thread_id: thread_id.to_string(),
             model: Some(model),

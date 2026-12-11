@@ -141,10 +141,6 @@ impl Sandboxable for UnifiedExecRuntime<'_> {
 }
 
 impl<'a> ToolRuntime<UnifiedExecRequest<'_>, UnifiedExecAttempt> for UnifiedExecRuntime<'a> {
-    fn command_approval(&mut self) -> Option<&mut CommandApproval> {
-        Some(&mut self.command_approval)
-    }
-
     fn turn_environment<'b>(&self, req: &'b UnifiedExecRequest<'_>) -> &'b TurnEnvironment {
         &req.prepared.turn_environment
     }

@@ -753,8 +753,7 @@ pub(crate) async fn begin_network_approval(
         network_policy.as_ref(),
         &registration_id,
         None,
-    )
-    .await?
+    )?
     else {
         return Ok(None);
     };

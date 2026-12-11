@@ -1,3 +1,7 @@
+use crate::responses_retry::terminal_error_event;
+use crate::rollout_budget::ResponseWork;
+use crate::rollout_budget::TurnWork;
+use crate::session::InputQueueEntry;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -2636,6 +2640,30 @@ impl SamplingRequestResult {
     }
 }
 
+/// The client carries IDs from added to done, so deferred items only need to suppress deltas.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Keep the single streaming item inline"
+)]
+enum ActiveItem {
+    Streaming(TurnItem),
+    Deferred,
+}
+
+fn streaming_item_for_delta<'a>(
+    active: Option<&'a ActiveItem>,
+    event: &str,
+) -> Option<&'a TurnItem> {
+    match active {
+        Some(ActiveItem::Streaming(item)) => Some(item),
+        Some(ActiveItem::Deferred) => None,
+        None => {
+            error_or_panic(format!("{event} without active item"));
+            None
+        }
+    }
+}
+
 /// Ephemeral per-response state for streaming a single proposed plan.
 /// This is intentionally not persisted or stored in session/state since it
 /// only exists while a response is actively streaming. The final plan text
@@ -3351,11 +3379,12 @@ async fn try_run_sampling_request(
     let effort = sess
         .reasoning_effort_for_request(&step_context.settings, super::RequestEffortUsage::Sampling)
         .await;
-    let sampling_timing_guard = turn_context.turn_timing_state.begin_sampling();
+    let mut sampling_timing_guard = turn_context
+        .turn_timing_state
+        .begin_sampling(&step_context.session_telemetry);
     let mut answer_moderation: Option<codex_protocol::protocol::TargetedAnswerModeration> = None;
     let mut response_completed = false;
     let mut includes_reasoning = step_context.settings.model_info.use_responses_lite;
-    let mut resampling = crate::guardian::ResponseResampling::new(&sess);
     let prompt = Arc::new(prompt);
     let mut resampling = crate::guardian::ResponseResampling::new(&sess, &prompt);
     let interrupt_at_boundary = SamplingInterrupt::enabled(&turn_context);
@@ -3615,13 +3644,8 @@ async fn try_run_sampling_request(
                         .insert(codex_api::ResponseId(response_id));
                 }
             }
-            ResponseEvent::OutputItemDone(item) => {
+            ResponseEvent::OutputItemDone(mut item) => {
                 between_items = true;
-                if item.id().is_none_or(|id| id.is_empty())
-                    && let Some(active_item) = &active_item
-                {
-                    item.set_id(Some(ResponseItemId::from_server(active_item.id())));
-                }
                 sess.assign_missing_response_item_id(&mut item);
                 sess.reserve_assistant_message_order(&turn_context, &item)
                     .await;

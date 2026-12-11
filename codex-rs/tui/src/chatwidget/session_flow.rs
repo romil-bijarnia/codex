@@ -346,7 +346,6 @@ impl ChatWidget {
             );
             self.add_to_history(history_cell::SessionNoticeCell(notice));
         }
-        self.transcript.saw_copy_source_this_turn = false;
         if previous_thread_id != self.thread_id {
             self.restore_el2_control_selection();
         }

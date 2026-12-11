@@ -61,7 +61,7 @@ impl App {
                 let mut command = tokio::process::Command::new(launcher.as_path());
                 command
                     .args(["--resume", &id.to_string(), "--workdir"])
-                    .arg(if forked.session.cwd.is_dir() {
+                    .arg(if forked.session.cwd.to_path_buf().is_dir() {
                         forked.session.cwd.to_path_buf()
                     } else {
                         std::env::current_dir()?

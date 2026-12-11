@@ -2,7 +2,6 @@
 //! save changes what the thread will restore when it is reopened.
 
 use super::LiveTurn;
-use super::check_legacy_turn_safety;
 use crate::config::edit::ConfigEditsBuilder;
 use crate::session::new_submission_id;
 use crate::session::session::Session;
@@ -150,12 +149,6 @@ impl Session {
                 &self.services.turn_environments.selections(),
             )
             .map_err(|e| e.to_string())?;
-            check_legacy_turn_safety(
-                turn,
-                &target.current,
-                &settings,
-                &config.original_config_do_not_use,
-            )?;
             Some((effort, settings))
         } else {
             None

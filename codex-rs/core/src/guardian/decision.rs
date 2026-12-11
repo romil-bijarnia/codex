@@ -131,7 +131,7 @@ pub(crate) fn decide_approval(
                 .approvals_reviewer
                 .can_set(&codex_protocol::config_types::ApprovalsReviewer::User)
                 .is_err();
-        let full_access = context.environments().has_full_access(
+        let has_full_access = context.environments().has_full_access(
             context.approval_policy,
             &turn.config.permissions.effective_permission_profile(),
         );

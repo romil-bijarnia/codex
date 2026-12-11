@@ -399,16 +399,14 @@ async fn run_compact_task_inner_impl(
                 sess.set_total_tokens_full(turn_context.as_ref()).await;
                 return Err(e);
             }
-            Err(e) if retries < max_retries => {
-                retries += 1;
-                let Some(delay) = e.retry_delay(retries) else {
-                    return Err(e);
-                };
-                let retry_after = e.retry_after();
-                sess.notify_stream_error(
-                    turn_context.as_ref(),
-                    format!("Reconnecting... {retries}/{max_retries}"),
-                    &e,
+            Err(e) => {
+                handle_response_stream_error(
+                    &mut retry_state,
+                    e,
+                    &mut client_session,
+                    &sess,
+                    &step_context,
+                    ResponsesStreamRequest::LocalCompaction(compaction_metadata.phase()),
                 )
                 .or_cancel(&step_context.turn_cancellation)
                 .await??;

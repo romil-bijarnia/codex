@@ -208,7 +208,7 @@ pub(super) async fn collect_guardian_prompt_items_with_parent_turn(
     };
     let recorded_root = parent_context
         .and_then(|context| context.root_evidence.as_deref())
-        .map(super::recorded_tool_call::root_messages)
+        .map(root_evidence_messages)
         .unwrap_or_default();
     let sections = collect_guardian_context(SectionInput {
         target: profile.target,
@@ -356,4 +356,25 @@ impl SectionHistory for FilteredGuardianHistory<'_> {
     ) -> Option<GuardianRootMessage> {
         self.0.render_retained_assistant(message)
     }
+}
+
+fn root_evidence_messages(
+    evidence: &codex_app_server_protocol::GuardianRootEvidence,
+) -> Vec<GuardianRootMessage> {
+    let mut messages = vec![GuardianRootMessage::RetainedContextScope];
+    if evidence.missing_user_instructions {
+        messages.push(GuardianRootMessage::IncompleteRootInstructions);
+    }
+    if evidence.missing_assistant_context {
+        messages.push(GuardianRootMessage::IncompleteAssistantContext);
+    }
+    messages.extend(evidence.messages.iter().map(|entry| match entry {
+        codex_app_server_protocol::GuardianRootEvidenceMessage::User(text) => {
+            GuardianRootMessage::User(text.clone())
+        }
+        codex_app_server_protocol::GuardianRootEvidenceMessage::Assistant(text) => {
+            GuardianRootMessage::Assistant(text.clone())
+        }
+    }));
+    messages
 }

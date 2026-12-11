@@ -919,6 +919,7 @@ impl App {
                         app_server.fork_thread_at(
                             &self.local_settings,
                             fork_config,
+                            app_server.uses_remote_workspace().then(|| self.chat_widget.session_workspace_roots()),
                             thread_id,
                             /*last_turn_id*/ None,
                             /*before_turn_id*/ None,
@@ -3929,8 +3930,13 @@ impl App {
                     tracing::warn!(%source, %error, "desktop file handoff failed");
                 }
             }
-            AppEvent::SidebarDocumentLoaded { backend_id, parent, request, result } => {
-                if let Some(doc) = self.sidebars.get_mut(&Some(parent)).and_then(|pane| pane.documents.get_mut(&request))
+            AppEvent::SidebarDocumentLoaded { backend_id, parent, tab, request, result } => {
+                let model_load = self.model_preview_load == Some(request);
+                if model_load {
+                    self.model_preview_load = None;
+                    tui.frame_requester().schedule_frame();
+                }
+                if let Some(doc) = self.threads.sidebars.get_mut(&Some(parent)).and_then(|pane| pane.documents.get_mut(&tab))
                     && doc.backend == backend_id
                 {
                     let snapshot = model_load && doc.model_loading() && app_server.backend_id() == backend_id;

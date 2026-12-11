@@ -1037,10 +1037,6 @@ impl Session {
             && !self.has_outstanding_durable_sleep()
             && !TurnStartKind::Automatic
                 .permits_mode(configuration.step_settings.collaboration_mode.mode))
-            || configuration
-                .step_settings
-                .validate(&configuration.step_settings_constraints(&configuration.environments))
-                .is_err()
         {
             *active = None;
             return None;

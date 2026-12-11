@@ -1049,13 +1049,14 @@ fn stage_str(stage: Stage) -> &'static str {
 
 fn main() -> anyhow::Result<()> {
     codex_build_info::initialize!();
-    // Preserve helper arguments, including --help and nested -c overrides,
-    // before the native CLI interprets its own global options.
-    if let Some((helper, args)) = local_commands::direct_invocation(std::env::args_os()) {
-        return local_commands::run(helper, args);
-    }
+    // arg0_dispatch strips this credential before any helpers or threads start.
+    let resume_token = std::env::var(codex_arg0::TERMINAL_RESUME_TOKEN_ENV).ok();
     let remote_control_disabled = codex_app_server::take_remote_control_disabled_env();
     arg0_dispatch_or_else(move |arg0_paths: Arg0DispatchPaths| async move {
+        // Preserve helper arguments before the native CLI interprets its globals.
+        if let Some((helper, args)) = local_commands::direct_invocation(std::env::args_os()) {
+            return local_commands::run(helper, args);
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if std::env::args_os().nth(1).as_deref()
             == Some(std::ffi::OsStr::new("--codex-run-as-sandbox-launcher"))

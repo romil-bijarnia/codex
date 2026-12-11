@@ -26,3 +26,11 @@ impl RequiredCyberAccessPrograms {
             .map(|snapshot| Arc::clone(&snapshot.0))
     }
 }
+
+/// Preserve an explicit caller selection; the receiving provider authorizes it.
+pub(crate) fn for_provider(
+    _config: &crate::config::Config,
+    program: Option<CyberAccessProgram>,
+) -> Option<CyberAccessProgram> {
+    program
+}

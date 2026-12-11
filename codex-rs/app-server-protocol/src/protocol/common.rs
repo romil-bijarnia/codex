@@ -998,6 +998,12 @@ client_request_definitions! {
         serialization: None,
         response: v2::ThreadItemsReadResponse,
     },
+    #[experimental("thread/images/read")]
+    ThreadImageRead => "thread/images/read" {
+        params: v2::ThreadImageReadParams,
+        serialization: None,
+        response: v2::ThreadImageReadResponse,
+    },
     /// Append raw Responses API items to the thread history without starting a user turn.
     ThreadInjectItems => "thread/inject_items" {
         params: v2::ThreadInjectItemsParams,

@@ -11,8 +11,10 @@ use super::step_settings::StepSettingsUpdate;
 use super::turn_context::TurnContext;
 use crate::config::ConstraintResult;
 use crate::environment_selection::validate_environment_ids_and_cwds;
+use crate::state::RunningTask;
 use codex_features::Feature;
-use codex_protocol::protocol::EnvironmentConfigState;
+use codex_protocol::config_types::CollaborationMode;
+use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::TurnEnvironmentSelection;
 use codex_protocol::protocol::TurnSettingsUpdate;
 use codex_protocol::protocol::TurnSettingsUpdateOutcome;
@@ -22,6 +24,29 @@ use tokio::sync::Notify;
 mod confirmed;
 pub(crate) use confirmed::ProposedSettings;
 pub(crate) use confirmed::SettingsOutcome;
+
+/// The running task and the settings its next model request will use.
+/// A later task may reuse the turn context, but has its own completion signal.
+pub(crate) struct LiveTurn {
+    pub(crate) turn: Arc<TurnContext>,
+    task_done: Arc<Notify>,
+    pub(crate) current: Arc<ResolvedStepSettings>,
+    pub(crate) subagent_limit: Option<usize>,
+}
+
+impl LiveTurn {
+    pub(crate) fn matches_chat_effort(&self, chat: &CollaborationMode) -> bool {
+        let current = self.current.selected_collaboration_mode();
+        current.model() == chat.model()
+            && current.settings.reasoning_effort == chat.settings.reasoning_effort
+    }
+
+    pub(super) fn matches(&self, task: &RunningTask) -> bool {
+        Arc::ptr_eq(&self.task_done, &task.done)
+            && Arc::ptr_eq(&self.turn, &task.turn_context)
+            && !task.cancellation_token.is_cancelled()
+    }
+}
 
 impl Session {
     pub(crate) async fn live_turn_settings(&self, turn_id: &str) -> Option<LiveTurn> {
@@ -264,12 +289,6 @@ impl Session {
             requirements
                 .approvals_reviewer
                 .can_set(&settings.approvals_reviewer())
-                .and_then(|()| {
-                    settings.selected().validate(&StepSettingsConstraints {
-                        requirements,
-                        ..constraints
-                    })
-                })
                 .map_err(|error| error.to_string())?;
         }
         Ok(settings)

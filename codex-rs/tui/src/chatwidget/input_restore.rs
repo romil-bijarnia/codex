@@ -858,6 +858,23 @@ impl ChatWidget {
         user_message: UserMessage,
         pending_pastes: Vec<(String, String)>,
     ) {
+        let composer =
+            self.composer_state_with_user_message_and_pastes(user_message, pending_pastes);
+        self.restore_composer_state(composer);
+    }
+
+    pub(super) fn composer_state_with_user_message(
+        &self,
+        user_message: UserMessage,
+    ) -> ThreadComposerState {
+        self.composer_state_with_user_message_and_pastes(user_message, Vec::new())
+    }
+
+    fn composer_state_with_user_message_and_pastes(
+        &self,
+        user_message: UserMessage,
+        pending_pastes: Vec<(String, String)>,
+    ) -> ThreadComposerState {
         let draft = self.bottom_pane.composer_draft_snapshot();
         let mut used_paste_placeholders = HashSet::new();
         let (user_message, mut pending_pastes) = remap_colliding_paste_placeholders(

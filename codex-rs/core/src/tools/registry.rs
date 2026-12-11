@@ -1142,6 +1142,82 @@ async fn handle_any_tool(
     Ok(result)
 }
 
+/// Only cancellation returns an error. Hook feedback and vetoes are outcomes.
+async fn apply_post_tool_use(
+    invocation: &ToolInvocation,
+    payload: Option<PostToolUsePayload>,
+) -> Result<Option<codex_hooks::PostToolUseOutcome>, FunctionCallError> {
+    let Some(payload) = payload else {
+        return Ok(None);
+    };
+    let outcome = run_post_tool_use_hooks(
+        &invocation.session,
+        invocation.step_context.as_ref(),
+        payload,
+        &invocation.environments.hook_ids(),
+    )
+    .or_cancel_tool(&invocation.cancellation_token)
+    .await?;
+    record_additional_contexts(
+        &invocation.session,
+        &invocation.turn,
+        outcome.additional_contexts.clone(),
+    )
+    .or_cancel_tool(&invocation.cancellation_token)
+    .await?;
+    Ok(Some(outcome))
+}
+
+fn function_post_tool_use_payload(
+    invocation: &ToolInvocation,
+    result: &dyn ToolOutput,
+) -> Option<PostToolUsePayload> {
+    let ToolPayload::Function { arguments } = &invocation.payload else {
+        return None;
+    };
+
+    if !result.success_for_logging() {
+        return None;
+    }
+    let tool_name = function_hook_tool_name(invocation);
+    let hooks = with_tool_environment_hooks(
+        &invocation.session,
+        &invocation.turn,
+        &invocation.step_context.environments,
+        &invocation.environments.hook_ids(),
+        /*tool_cwd*/ None,
+    );
+    if !hooks.has_post_tool_use_match(tool_name.name(), tool_name.matcher_aliases()) {
+        return None;
+    }
+
+    Some(PostToolUsePayload {
+        tool_cwd: result.post_tool_use_cwd(),
+        tool_name,
+        tool_use_id: result.post_tool_use_id(&invocation.call_id),
+        parent_tool_use_id: None,
+        tool_input: result
+            .post_tool_use_input(&invocation.payload)
+            .unwrap_or_else(|| function_hook_tool_input(arguments)),
+        tool_response: result
+            .post_tool_use_response(&invocation.call_id, &invocation.payload)
+            .or_else(|| {
+                // Most function tools can expose their model-facing output
+                // as the hook response. Outputs with a more stable hook
+                // contract should override post_tool_use_response above.
+                let ResponseInputItem::FunctionCallOutput {
+                    output: FunctionCallOutputPayload { body, .. },
+                    ..
+                } = result.to_response_item(&invocation.call_id, &invocation.payload)
+                else {
+                    return None;
+                };
+
+                serde_json::to_value(body).ok()
+            })?,
+    })
+}
+
 fn function_hook_tool_name(invocation: &ToolInvocation) -> HookToolName {
     // Preserve hook names across request tool namespace moves.
     if let Some(namespace) = request_tool_namespace(&invocation.tool_name.name)

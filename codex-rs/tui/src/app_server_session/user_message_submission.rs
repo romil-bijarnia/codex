@@ -346,7 +346,6 @@ impl AppServerSession {
                 settings.approval_policy,
                 settings.approvals_reviewer,
                 settings.permissions,
-                settings.workspace_roots,
                 model.to_string(),
                 effort.clone(),
                 *summary,
@@ -359,7 +358,7 @@ impl AppServerSession {
             .await;
         match response {
             Ok(response) => {
-                let admission = UserMessageAdmission::StartResponse(response.turn.id);
+                let admission = UserMessageAdmission::StartResponse(admitted_id(response.turn));
                 Ok((admission, take_selection(self)))
             }
             Err(error) => {

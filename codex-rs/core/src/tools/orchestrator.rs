@@ -66,7 +66,9 @@ impl ToolOrchestrator {
             &tool_ctx.step_context.environments,
             attempt.enforce_managed_network,
             network_approval_spec,
-        ) {
+        )
+        .await
+        {
             Ok(network_approval) => network_approval,
             Err(err) => return (Err(err), None),
         };
@@ -130,7 +132,7 @@ impl ToolOrchestrator {
         );
         let attempt = SandboxAttempt {
             sandbox_override: SandboxOverride::BypassSandboxFirstAttempt,
-            sandbox: SandboxType::None,
+            local_selection: SandboxSelection::Explicit(SandboxType::None),
             sandbox_requested: false,
             permissions: permission_profile,
             exec_server_permissions: permission_profile,

@@ -1701,6 +1701,9 @@ pub(crate) enum AppEvent {
         model: String,
     },
 
+    /// Adopt the widget's active catalog without requesting another model list.
+    SyncModelCatalog,
+
     /// Disable Daybreak after an incompatible explicit model choice, without restoring a model.
     DisableDaybreakForModelChange {
         thread_id: ThreadId,

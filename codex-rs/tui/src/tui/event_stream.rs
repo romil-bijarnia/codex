@@ -329,6 +329,8 @@ pub struct TuiEventStream<S: EventSource + Default + Unpin = CrosstermEventSourc
     terminal_focused: Arc<AtomicBool>,
     poll_draw_first: bool,
     wheel_events_since_draw: usize,
+    pub(crate) dialog_status: crate::terminal_program_status::DialogStatus,
+    pub(crate) coalesce_divider_drags: bool,
     #[cfg(unix)]
     suspend_context: crate::tui::job_control::SuspendContext,
     #[cfg(unix)]
@@ -351,6 +353,8 @@ impl<S: EventSource + Default + Unpin> TuiEventStream<S> {
             terminal_focused,
             poll_draw_first: false,
             wheel_events_since_draw: 0,
+            dialog_status: Default::default(),
+            coalesce_divider_drags: false,
             #[cfg(unix)]
             suspend_context,
             #[cfg(unix)]

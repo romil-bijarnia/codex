@@ -238,6 +238,7 @@ mod connector_mentions;
 mod conversation_workspace;
 mod daemon_menu;
 mod daybreak;
+mod dots;
 mod el2_control;
 mod empty_state_policy;
 mod event_dispatch;
