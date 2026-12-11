@@ -1,0 +1,43 @@
+{
+  "schema": 1,
+  "preserve_all_committed_changes": true,
+  "retained_behaviours": [
+    {
+      "id": "guardian-and-permissions",
+      "description": "Retain the personal harness permission choices and local Guardian, approval and MCP handling."
+    },
+    {
+      "id": "execution-and-network",
+      "description": "Retain the corresponding local execution, command and network policy changes."
+    },
+    {
+      "id": "el2-control",
+      "description": "Retain the owner harness marker, EL2 permission picker and saved selection."
+    },
+    {
+      "id": "steering-and-sessions",
+      "description": "Retain steering-only input, session lifecycle and explicit goal-pause behaviour."
+    },
+    {
+      "id": "models-and-persistence",
+      "description": "Retain Daybreak model switching, reasoning choices and saved settings."
+    },
+    {
+      "id": "terminal-and-desktop",
+      "description": "Retain terminal input and display changes, fork windows, native file opening and bundled helpers."
+    },
+    {
+      "id": "voice",
+      "description": "Retain voice playback and device changes and the matching-source voice runtime."
+    }
+  ],
+  "required_checks": [
+    "voice-runtime",
+    "owner-defaults",
+    "owner-mcp",
+    "mcp-approvals",
+    "steering",
+    "daybreak-defaults",
+    "fork-window"
+  ]
+}

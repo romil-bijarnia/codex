@@ -4,8 +4,13 @@ The primary source is `romil-bijarnia/codex`, branch `main`. Its exact upstream
 release base is recorded in `distribution/manifest.json`. The native customizations
 and helpers are ordinary tracked source files. The local checkout is `$HOME/Work/codex`.
 
-Use [UPDATE.md](UPDATE.md) for `codex update`, which integrates the custom source
-with new published upstream releases, including alphas, without whole-file overrides.
+Use [UPDATE.md](UPDATE.md) for the one-command `codex update` workflow: get the
+newest official stable release, replay the retained custom patches, build, check
+and select the complete package. `--channel latest` includes alpha releases.
+The protected behaviours and required checks are recorded in
+[distribution/retained-changes.json](distribution/retained-changes.json); the
+initial set keeps all current custom changes, including Guardian and permissions.
+Exact patches and their hashes are retained with each update candidate.
 The manifest is the current baseline, not a permanent update ceiling.
 See [WORKFLOW.md](WORKFLOW.md) for the original pinned-source build workflow.
 The build in `distribution/` verifies the exact release tag,

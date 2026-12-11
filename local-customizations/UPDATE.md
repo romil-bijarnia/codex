@@ -4,22 +4,29 @@
 codex update
 ```
 
-The default target is the newest published upstream release, including alpha
-releases. This command does not replace the harness with the official binary.
-It performs ordinary Git, build and verification operations without model calls.
-Compilation can still take time, but it does not need a CLI-model conversation.
+This one command gets the newest official stable release, reapplies the retained
+custom changes, builds and checks the complete package, publishes the verified
+source and selects the new CLI. These steps make no model requests. Native source
+patches require compilation; they cannot be applied to a downloaded executable.
+Use `--channel latest` to include alpha releases.
 
-The current personal fork is the single authoritative customization source.
-The updater computes its complete difference from its recorded upstream baseline
-and merges that difference into the newest upstream release with Git's
-three-way merge. The recorded release is the merge base even when upstream was
-published from a different branch. Using only the history's common ancestor
-would wrongly carry changes from the old upstream release into the new one.
-The updater does not freeze whole files, use a blanket `ours`/`theirs` policy,
-or discard upstream changes just because they touch custom code. It does not mix in
-the other launcher's independent custom branch or replace the fork with a curated
-subset of features. The intended result is one `codex` command; `codex+1` is
-retired only after the unified custom package has passed verification.
+The current personal fork is the authoritative source for the retained changes.
+[distribution/retained-changes.json](distribution/retained-changes.json) names the
+protected behaviours and their required checks. The initial set preserves all
+existing committed custom changes, including Guardian, permissions and EL2;
+related execution, network and MCP changes are kept with them.
+
+For each update, the updater saves `native.patch` and `helpers.patch` with their
+hashes and exact source/base revisions in the candidate's `patches/series.json`.
+It replays these patches against the recorded upstream base and verifies that
+the reconstructed tree matches the retained source. It then integrates that tree
+with the new release using Git's three-way merge. The explicit recorded base
+preserves upstream renames and releases published from different branches.
+
+The process preserves behaviour without freezing whole files or choosing an
+entire side of an overlapping change. It does not combine another launcher's
+independent custom branch. The recognised old `codex+1` command is retired only
+after the unified custom package has passed verification.
 
 Generated Cargo workspace version stamps are normalized separately. Actual custom
 dependency pins and dependency-edge changes are still three-way merged; they are
@@ -43,10 +50,15 @@ release published while the conflicts were being resolved. To finish preparing
 without building or installing, use `codex update --prepare-only --continue`.
 
 Clean candidates must pass updater tests, the native build and the existing
-synthetic package checks, including permission/MCP, steering, fork-window and
-native voice checks. Their exact tag, source revision and resource hashes remain
-in the receipt. The verified source is pushed normally to the personal repository
-before installation; a failed push, build or check leaves the selected package
+synthetic package checks. The retained-change contract requires owner permission
+defaults, owner MCP/Guardian handling, MCP approvals, Daybreak, steering,
+fork-window and native voice checks before installation. Receipts retain the
+patch-set identity, protected behaviours, exact tag, source revision and resource
+hashes. These checks use disposable profiles and synthetic responses; they do
+not establish every possible runtime behaviour or kernel activation.
+
+The verified source is pushed normally to the personal repository before
+installation; a failed patch, build, check or push leaves the selected package
 unchanged. A newer installed upstream version is never silently downgraded.
 
 The final selection is atomic. Settings, account data, sessions and active chats
@@ -62,8 +74,10 @@ codex custom-status
 ```
 
 `--check` queries release/provenance metadata but does not attempt integration.
-`--prepare-only` exercises the real integration without compilation or installation.
-`--channel stable` selects stable releases only, but still refuses a downgrade.
+`--prepare-only` writes a private candidate and exercises real patch replay and
+integration without building or installing the CLI. It may install the required
+Rust toolchain to reconcile the workspace lockfile, so it is not read-only.
+Stable is the default channel; `--channel latest` also considers alpha releases.
 The updater uses committed fork source. It stops at a dirty source checkout
 rather than overwriting it or publishing unreviewed files.
 

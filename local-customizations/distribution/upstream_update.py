@@ -13,6 +13,7 @@ import time
 import tomllib
 
 from common import CONFIG, REPO, api, atomic_write, output, run, sha256, source_root
+from retained_patches import record_patchset, verify_patchset
 
 
 RELEASE = re.compile(r'rust-v(\d+)\.(\d+)\.(\d+)(?:-alpha\.(\d+(?:\.\d+)*))?')
@@ -238,6 +239,7 @@ def write_receipt(folder, report):
 def resume_candidate(source, folder, custom, release, report):
     if report.get('merge_format') != RESUME_FORMAT:
         raise RuntimeError('This older conflict has no recorded merge index; it cannot be continued.')
+    verify_patchset(folder, report)
     merge_head = subprocess.run(['git', '-C', str(source), 'rev-parse', '--verify', 'MERGE_HEAD'],
                                 capture_output=True, text=True, check=False)
     if (report.get('checkout') != str(source)
@@ -313,6 +315,7 @@ def prepare_candidate(root, custom, release, folder, *, continuation=False):
                 if (commit and report.get('status') in ('prepared', 'installed')
                         and output(['git', '-C', source, 'rev-parse', 'HEAD']) == commit
                         and not output(['git', '-C', source, 'status', '--porcelain'])):
+                    verify_patchset(folder, report)
                     pin = manifest_at(source, commit)
                     if (pin.get('upstream_release') != release['tag_name']
                             or pin.get('upstream_commit') != report.get('upstream_commit')
@@ -333,6 +336,12 @@ def prepare_candidate(root, custom, release, folder, *, continuation=False):
     custom_tree = normalized_custom_tree(source, base, custom, folder)
     if custom_tree == git_tree(source, base):
         raise RuntimeError('The custom delta is empty; refusing to substitute bare upstream for the harness.')
+    # Keep the exact retained diffs, then reconstruct them independently. A
+    # successful replay must reproduce every committed customization before any
+    # upstream integration, build, publication or package selection can happen.
+    patchset = record_patchset(source, base, custom, folder, custom_tree)
+    custom_tree = patchset['patchset_tree']
+    print('Saved and verified your retained patches; integrating ' + release['tag_name'] + '.', flush=True)
 
     # Git uses exact recorded base B for both sides, not the merge-base that
     # history happens to imply. The final commit still uses the original parents.
@@ -343,7 +352,7 @@ def prepare_candidate(root, custom, release, folder, *, continuation=False):
               'upstream_commit': upstream, 'checkout': str(source), 'installed': False,
               'resource_sha256': resource_digest(release), 'merge_format': RESUME_FORMAT,
               'staging_head': staging_head, 'staging_merge_head': staging_merge_head,
-              'customization_policy': 'personal-fork-only'}
+              'customization_policy': 'personal-fork-only', **patchset}
     merged = subprocess.run(['git', '-C', str(source), '-c', 'rerere.enabled=false',
                              '-c', 'core.hooksPath=/dev/null', '-c', 'merge.conflictStyle=diff3',
                              'merge', '--no-commit', '--no-ff', '--no-edit', staging_merge_head],
@@ -388,6 +397,20 @@ def pending_release(state, custom, requested, channel):
     if release.get('tag_name') != tag or release.get('draft'):
         raise RuntimeError(f'The recorded release {tag} is no longer published.')
     return release
+
+
+def verify_build_checks(result, report, commit):
+    """Require evidence for the selected retained behaviours before installation."""
+    if result.get('source_commit') != commit or result.get('real_model_requests') != 0:
+        raise RuntimeError('The build receipt does not match the verified candidate. Nothing was installed.')
+    if (result.get('patchset_sha256') != report['patchset_sha256']
+            or result.get('retained_behaviours') != report['retained_behaviours']
+            or result.get('required_custom_checks') != report['required_checks']):
+        raise RuntimeError('The build receipt does not match your retained patches. Nothing was installed.')
+    missing = sorted(set(report['required_checks']) - set(result.get('check_suites', [])))
+    if missing:
+        raise RuntimeError('Required custom behaviour checks did not pass: ' + ', '.join(missing)
+                           + '. Nothing was installed.')
 
 
 def update(args):
@@ -441,11 +464,18 @@ def update(args):
             print(f'Prepared {commit} in {source}. No build was started and nothing was installed.')
             return
         recipe = source / 'local-customizations/distribution'
+        report = json.loads((folder / 'result.json').read_text())
+        verify_patchset(folder, report)
         env = dict(os.environ, CODEX_BUILD_CACHE=str(Path.home() / '.cache/codex-upstream-update'))
         run([sys.executable, '-B', '-m', 'unittest', 'discover', '-s', recipe / 'tests'], env=env)
         plan = folder / 'plan.json'
         # Use the candidate's recipe and source pin, never the old installer's baseline.
         run([sys.executable, '-B', recipe / 'build.py', 'plan', '--revision', commit, '--out', plan], env=env)
+        build_plan = json.loads(plan.read_text())
+        build_plan.update(patchset_sha256=report['patchset_sha256'],
+                          retained_behaviours=report['retained_behaviours'],
+                          required_custom_checks=report['required_checks'])
+        atomic_write(plan, json.dumps(build_plan, indent=2) + '\n')
         print('Building and testing your custom harness locally. This makes no model requests.', flush=True)
         attempt = len(list(folder.glob('build-*'))) + 1
         work = folder / f'build-{attempt}'
@@ -453,8 +483,8 @@ def update(args):
              '--work', work, '--out', folder / 'release'], env=env)
         manifest = folder / 'release/release-manifest.json'
         result = json.loads(manifest.read_text())
-        if result.get('source_commit') != commit or result.get('real_model_requests') != 0:
-            raise RuntimeError('The build receipt does not match the verified candidate. Nothing was installed.')
+        verify_build_checks(result, report, commit)
+        verify_patchset(folder, report)
         # Publication is a normal fast-forward push; never force-push over new work.
         run(['git', '-C', source, 'push', 'origin', f'{commit}:refs/heads/{CONFIG["source_branch"]}'])
         package = work / 'official'
@@ -482,8 +512,8 @@ def main():
     parser.add_argument('--prepare-only', action='store_true', help='Integrate in a private checkout without compiling or installing')
     parser.add_argument('--continue', dest='continue_update', nargs='?', const='', metavar='RELEASE',
                         help='Resume a recorded merge or prepared candidate (optionally specify its release tag)')
-    parser.add_argument('--channel', choices=('latest', 'stable'), default='latest',
-                        help='Latest includes alpha releases; a downgrade is always rejected')
+    parser.add_argument('--channel', choices=('latest', 'stable'), default='stable',
+                        help='Stable is the default; latest includes alpha releases; a downgrade is always rejected')
     args = parser.parse_args()
     if args.check and args.continue_update is not None:
         parser.error('--check cannot be combined with --continue')

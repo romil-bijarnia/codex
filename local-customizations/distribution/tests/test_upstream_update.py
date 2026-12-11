@@ -55,6 +55,8 @@ class UpstreamUpdateTests(unittest.TestCase):
         nested = root / 'local-customizations/distribution';nested.mkdir(parents=True)
         manifest = dict(common.CONFIG, upstream_commit=base)
         (nested / 'manifest.json').write_text(json.dumps(manifest))
+        (nested / 'retained-changes.json').write_text(
+            (common.ROOT / 'retained-changes.json').read_text())
         (root / 'custom_tool.rs').write_text('additional interface\n')
         local_lines = list(old);local_lines[3] = 'custom permission behaviour\n'
         (root / 'native.rs').write_text(''.join(local_lines))
@@ -321,6 +323,120 @@ class UpstreamUpdateTests(unittest.TestCase):
         for assets in ([], [dict(self.release['assets'][0], digest=None)], self.release['assets'] * 2):
             with self.subTest(assets=assets), self.assertRaises(RuntimeError):
                 updater.resource_digest(dict(self.release, assets=assets))
+
+    def test_saved_patch_tampering_prevents_candidate_reuse(self):
+        root, custom, _ = self.fixture()
+        folder = self.home / 'update'
+        self.prepare(root, custom, folder)
+        patch_file = folder / 'patches/helpers.patch'
+        patch_file.write_bytes(patch_file.read_bytes() + b'corruption\n')
+        with self.assertRaisesRegex(RuntimeError, 'patch|digest|hash'):
+            updater.prepare_candidate(root, custom, self.release, folder)
+
+    def test_one_update_runs_patch_build_check_publish_install_in_order(self):
+        self.exercise_pipeline()
+
+    def test_failed_protection_check_keeps_working_installation(self):
+        self.exercise_pipeline(failure='missing-check')
+
+    def test_wrong_patch_receipt_keeps_working_installation(self):
+        self.exercise_pipeline(failure='wrong-patches')
+
+    def test_failed_build_keeps_working_installation(self):
+        self.exercise_pipeline(failure='build')
+
+    def test_failed_source_publication_keeps_working_installation(self):
+        self.exercise_pipeline(failure='push')
+
+    def exercise_pipeline(self, failure=None):
+        root, custom, _ = self.fixture()
+        home = self.home / 'profile'
+        old = home / 'packages/standalone/releases/old'
+        old.mkdir(parents=True)
+        selected = old.parent.parent / 'current'
+        selected.symlink_to(old)
+        (old / 'custom-build.json').write_text(json.dumps({
+            'upstream_release': 'rust-v2.0.0', 'source_commit': custom}))
+        steps = []
+        original_run = common.run
+
+        def mechanical_step(arguments, **kwargs):
+            args = [str(arg) for arg in arguments]
+            if args[0] == 'git':
+                if 'fetch' in args and args[-2].startswith('https://github.com/'):
+                    args[-2] = str(root)
+                if 'push' in args:
+                    steps.append('push')
+                    if failure == 'push':
+                        raise subprocess.CalledProcessError(1, args)
+                    return subprocess.CompletedProcess(args, 0)
+                return original_run(args, **kwargs)
+            if 'unittest' in args:
+                steps.append('updater-checks')
+            elif 'plan' in args:
+                steps.append('plan')
+                plan = Path(args[args.index('--out') + 1])
+                plan.write_text(json.dumps({'source_commit': args[args.index('--revision') + 1]}))
+            elif 'build' in args:
+                steps.append('build-and-behaviour-checks')
+                if failure == 'build':
+                    raise subprocess.CalledProcessError(1, args)
+                plan = json.loads(Path(args[args.index('--plan') + 1]).read_text())
+                result = dict(plan, real_model_requests=0,
+                              check_suites=list(plan['required_custom_checks']))
+                if failure == 'missing-check':
+                    result['check_suites'].remove('owner-mcp')
+                elif failure == 'wrong-patches':
+                    result['patchset_sha256'] = '0' * 64
+                out = Path(args[args.index('--out') + 1])
+                out.mkdir(parents=True)
+                (out / 'release-manifest.json').write_text(json.dumps(result))
+                package = Path(args[args.index('--work') + 1]) / 'official/package'
+                package.mkdir(parents=True)
+                (package / 'codex-package.json').write_text('{}')
+            elif 'install-package' in args:
+                steps.append('install')
+                candidate = Path(args[args.index('--package') + 1])
+                selected.unlink()
+                selected.symlink_to(candidate)
+            else:
+                self.fail('Unexpected updater operation: ' + repr(args))
+            return subprocess.CompletedProcess(args, 0)
+
+        with patch.dict('os.environ', CODEX_HOME=str(home), GIT_AUTHOR_NAME='Fixture',
+                        GIT_AUTHOR_EMAIL='fixture@example.invalid', GIT_COMMITTER_NAME='Fixture',
+                        GIT_COMMITTER_EMAIL='fixture@example.invalid'), \
+             patch.object(updater, 'latest_release', return_value=self.release), \
+             patch.object(updater, 'source_root', return_value=root), \
+             patch.object(updater, 'custom_revision', return_value=custom), \
+             patch.object(updater, 'run', side_effect=mechanical_step), \
+             contextlib.redirect_stdout(io.StringIO()):
+            args = SimpleNamespace(channel='stable', check=False, prepare_only=False)
+            if failure:
+                with self.assertRaises((RuntimeError, subprocess.CalledProcessError)):
+                    updater.update(args)
+                self.assertEqual(selected.resolve(), old)
+                self.assertNotIn('install', steps)
+                if failure != 'push':
+                    self.assertNotIn('push', steps)
+            else:
+                updater.update(args)
+                self.assertEqual(steps, ['updater-checks', 'plan', 'build-and-behaviour-checks',
+                                         'push', 'install'])
+                self.assertNotEqual(selected.resolve(), old)
+                report = json.loads(next((home / 'state/codex-customizations/updates').glob('*/result.json')).read_text())
+                self.assertTrue(report['installed'])
+                self.assertIn('guardian-and-permissions', report['retained_behaviours'])
+                self.assertIn('owner-mcp', report['required_checks'])
+                self.assertEqual(self.git(root, 'rev-parse', 'HEAD'), report['source_commit'])
+                self.assertIn('custom permission behaviour', (root / 'native.rs').read_text())
+                self.assertIn('new upstream feature', (root / 'native.rs').read_text())
+        self.assertEqual(self.git(root, 'status', '--porcelain'), '')
+
+    def test_plain_command_defaults_to_stable(self):
+        with patch.object(sys, 'argv', ['codex update']), patch.object(updater, 'update') as update:
+            self.assertEqual(updater.main(), 0)
+        self.assertEqual(update.call_args.args[0].channel, 'stable')
 
     def test_alpha_pin_and_manifest_keep_exact_identity_and_voice_checks(self):
         config = dict(common.CONFIG, upstream_channel='alpha', upstream_release=self.release['tag_name'])
