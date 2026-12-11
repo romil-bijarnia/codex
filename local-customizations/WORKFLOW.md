@@ -20,18 +20,23 @@ GitHub's fork banner compares against development main, not the recorded release
 codex update
 ```
 
-See [UPDATE.md](UPDATE.md). This command gets the newest official stable release,
+See [UPDATE.md](UPDATE.md). This command gets the newest official alpha release,
 exports the retained committed changes as `native.patch` and `helpers.patch`,
 replays and verifies them, builds and checks the package, publishes its source
-and selects it. `--channel latest` includes alpha releases. Compilation is
+and selects it. Custom changes win overlaps by default. `--channel stable` selects
+stable releases; `--channel latest` considers both channels. Compilation is
 required for native patches; ordinary updates need no model conversation.
 
 The initial retained set includes all current custom changes, including Guardian,
 permissions and their execution, network and MCP dependencies. Each candidate's
 `patches/series.json` records exact patches, hashes and source/base revisions.
 The verified patch tree is integrated against the explicit recorded upstream
-base with a three-way merge; entire files are not frozen. A real incompatibility
-retains the candidate for resolution and leaves the working installation selected.
+base with a three-way merge. Custom text hunks take priority over conflicting
+upstream hunks, while unrelated upstream changes remain. Structural conflicts
+select custom existence/content and record the affected paths; entire files are
+not frozen. `--conflicts stop` retains overlaps for explicit resolution. Custom
+priority can still expose native API or behaviour incompatibilities, so build
+and required checks must pass before replacing the working installation.
 The source/resource pin advances together after successful integration.
 
 Do not use GitHub Sync fork against development main as a substitute for this

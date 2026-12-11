@@ -65,7 +65,9 @@ class UpstreamUpdateTests(unittest.TestCase):
         custom = self.commit(root, 'Custom harness')
         self.git(root, 'checkout', '-q', '--detach', common_base if sibling_upstream else base)
         upstream_lines = list(lines)
-        upstream_lines[3 if overlapping else 30] = 'new upstream feature\n'
+        upstream_lines[30] = 'new upstream feature\n'
+        if overlapping:
+            upstream_lines[3] = 'conflicting upstream permission behaviour\n'
         (root / 'native.rs').write_text(''.join(upstream_lines))
         if renamed:
             self.git(root, 'mv', 'native.rs', 'moved.rs')
@@ -76,7 +78,7 @@ class UpstreamUpdateTests(unittest.TestCase):
         self.git(root, 'checkout', '-q', 'main')
         return root, custom, upstream
 
-    def prepare(self, root, custom, folder, continuation=False, release=None):
+    def prepare(self, root, custom, folder, continuation=False, release=None, conflict_policy='stop'):
         real_run = common.run
         def local_fetch(args, **kwargs):
             args = list(args)
@@ -87,7 +89,8 @@ class UpstreamUpdateTests(unittest.TestCase):
         with patch.object(updater, 'run', side_effect=local_fetch), \
              patch.dict('os.environ', GIT_AUTHOR_NAME='Fixture', GIT_AUTHOR_EMAIL='fixture@example.invalid',
                         GIT_COMMITTER_NAME='Fixture', GIT_COMMITTER_EMAIL='fixture@example.invalid'):
-            return updater.prepare_candidate(root, custom, release or self.release, folder, continuation=continuation)
+            return updater.prepare_candidate(root, custom, release or self.release, folder,
+                                             continuation=continuation, conflict_policy=conflict_policy)
 
     def test_installed_other_branch_is_not_used_as_a_second_customization_source(self):
         root, custom, _ = self.fixture()
@@ -107,7 +110,8 @@ class UpstreamUpdateTests(unittest.TestCase):
              contextlib.redirect_stdout(io.StringIO()):
             updater.update(args)
         prepare.assert_called_once_with(root, custom, self.release,
-            home / 'state/codex-customizations/updates' / (self.release['tag_name'] + '-' + custom[:12]))
+            home / 'state/codex-customizations/updates' / (self.release['tag_name'] + '-' + custom[:12]),
+            conflict_policy='custom')
 
     def test_other_source_branch_is_not_implicitly_published_to_main(self):
         root, _, _ = self.fixture()
@@ -147,6 +151,17 @@ class UpstreamUpdateTests(unittest.TestCase):
             self.assertEqual(updater.latest_release('latest'), self.release)
         self.assertEqual(api.call_count, 2)
         sleep.assert_called_once_with(1)
+
+    def test_alpha_channel_selects_newest_alpha_even_with_newer_stable_present(self):
+        old_alpha = dict(self.release, tag_name='rust-v2.0.1-alpha.1')
+        stable = dict(self.release, tag_name='rust-v2.1.0', prerelease=False)
+        wrong_flag = dict(self.release, tag_name='rust-v3.0.0-alpha.1', prerelease=False)
+        draft = dict(self.release, tag_name='rust-v4.0.0-alpha.1', draft=True)
+        with patch.object(updater, 'api', return_value=[stable, old_alpha, self.release, wrong_flag, draft]):
+            self.assertEqual(updater.latest_release('alpha'), self.release)
+        with patch.object(updater, 'api', return_value=[stable]):
+            with self.assertRaisesRegex(RuntimeError, 'channel alpha'):
+                updater.latest_release('alpha')
 
     def test_same_file_keeps_custom_section_and_new_upstream_section(self):
         root, custom, upstream = self.fixture()
@@ -196,6 +211,48 @@ class UpstreamUpdateTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'recorded source conflict'):
                 updater.prepare_candidate(root, custom, self.release, folder)
             run.assert_not_called()
+
+    def test_custom_priority_wins_overlap_and_preserves_unrelated_upstream_feature(self):
+        root, custom, upstream = self.fixture(overlapping=True)
+        folder = self.home / 'update'
+        source, candidate = self.prepare(root, custom, folder, conflict_policy='custom')
+        text = (source / 'native.rs').read_text()
+        self.assertIn('custom permission behaviour', text)
+        self.assertIn('new upstream feature', text)
+        self.assertNotIn('conflicting upstream permission behaviour', text)
+        self.assertEqual(self.git(source, 'status', '--porcelain'), '')
+        self.assertEqual(self.git(source, 'rev-list', '--parents', '-n', '1', candidate).split(),
+                         [candidate, custom, upstream])
+        self.assertEqual(json.loads((folder / 'result.json').read_text())['conflict_policy'], 'custom')
+        with self.assertRaisesRegex(RuntimeError, 'different conflict policy'):
+            self.prepare(root, custom, folder, conflict_policy='stop')
+
+    def test_custom_priority_keeps_custom_deletion_over_upstream_modification(self):
+        root, _, _ = self.fixture()
+        (root / 'native.rs').unlink()
+        custom = self.commit(root, 'Delete a custom interface')
+        folder = self.home / 'update'
+        source, _ = self.prepare(root, custom, folder, conflict_policy='custom')
+        self.assertFalse((source / 'native.rs').exists())
+        report = json.loads((folder / 'result.json').read_text())
+        self.assertEqual(report['custom_priority_paths'], [
+            {'path': 'native.rs', 'action': 'custom-deletion'}])
+        self.assertEqual(self.git(source, 'status', '--porcelain'), '')
+
+    def test_custom_priority_keeps_custom_modification_over_upstream_deletion(self):
+        root, custom, upstream = self.fixture()
+        self.git(root, 'checkout', '-q', '--detach', upstream)
+        (root / 'native.rs').unlink()
+        upstream = self.commit(root, 'Delete upstream interface')
+        self.git(root, 'tag', '-f', self.release['tag_name'], upstream)
+        self.git(root, 'checkout', '-q', 'main')
+        folder = self.home / 'update'
+        source, _ = self.prepare(root, custom, folder, conflict_policy='custom')
+        self.assertIn('custom permission behaviour', (source / 'native.rs').read_text())
+        report = json.loads((folder / 'result.json').read_text())
+        self.assertEqual(report['custom_priority_paths'], [
+            {'path': 'native.rs', 'action': 'custom-version'}])
+        self.assertEqual(self.git(source, 'status', '--porcelain'), '')
 
     def test_staged_resolution_prepares_the_exact_merge_and_reuses_it(self):
         root, custom, upstream = self.fixture(overlapping=True)
@@ -433,10 +490,11 @@ class UpstreamUpdateTests(unittest.TestCase):
                 self.assertIn('new upstream feature', (root / 'native.rs').read_text())
         self.assertEqual(self.git(root, 'status', '--porcelain'), '')
 
-    def test_plain_command_defaults_to_stable(self):
+    def test_plain_command_defaults_to_alpha_and_custom_priority(self):
         with patch.object(sys, 'argv', ['codex update']), patch.object(updater, 'update') as update:
             self.assertEqual(updater.main(), 0)
-        self.assertEqual(update.call_args.args[0].channel, 'stable')
+        self.assertEqual(update.call_args.args[0].channel, 'alpha')
+        self.assertEqual(update.call_args.args[0].conflicts, 'custom')
 
     def test_alpha_pin_and_manifest_keep_exact_identity_and_voice_checks(self):
         config = dict(common.CONFIG, upstream_channel='alpha', upstream_release=self.release['tag_name'])

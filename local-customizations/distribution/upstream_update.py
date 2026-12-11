@@ -47,7 +47,10 @@ def latest_release(channel):
         releases = [releases]
     choices = [r for r in releases if not r.get('draft')
                and RELEASE.fullmatch(r.get('tag_name', ''))
-               and (channel == 'latest' or not r.get('prerelease'))]
+               and (channel == 'latest'
+                    or channel == 'stable' and not r.get('prerelease')
+                    or channel == 'alpha' and r.get('prerelease') is True
+                    and '-alpha.' in r['tag_name'])]
     if not choices:
         raise RuntimeError(f'No published upstream release for channel {channel}.')
     return max(choices, key=lambda r: version_key(r['tag_name']))
@@ -182,7 +185,7 @@ def mark_lock_conflict(source, base, upstream, custom):
         input='\n'.join(lines) + '\n', text=True)
 
 
-def reconcile_workspace_lock(source, base, custom, folder, *, upstream, resolved=False):
+def reconcile_workspace_lock(source, base, custom, folder, *, upstream, resolved=False, conflict_policy='stop'):
     """Merge real lock changes separately from generated workspace version stamps."""
     from lockfile import LockfileMergeConflict, merge_lockfile
     path = 'codex-rs/Cargo.lock'
@@ -209,7 +212,8 @@ def reconcile_workspace_lock(source, base, custom, folder, *, upstream, resolved
         names = {p['name'] for p in metadata['packages'] if p['id'] in members}
         try:
             merged = merge_lockfile(base_text, custom_text, output(['git', '-C', source, 'show', f'{upstream}:{path}']) + '\n',
-                                    custom_manifest['workspace']['package']['version'], names)
+                                    custom_manifest['workspace']['package']['version'], names,
+                                    conflict_policy=conflict_policy)
         except LockfileMergeConflict as error:
             (source / path).write_text(error.merged_text)
             raise WorkspaceLockConflict(f'Genuine custom dependency conflict in {path}; no package was installed.') from error
@@ -234,6 +238,34 @@ def receipt_matches(report, custom, release):
 
 def write_receipt(folder, report):
     atomic_write(folder / 'result.json', json.dumps(report, indent=2) + '\n')
+
+
+def resolve_custom_conflicts(source):
+    """Apply the custom side of structural conflicts left after -Xtheirs.
+
+    Textual overlap is resolved at hunk granularity by Git. Remaining paths can
+    be modify/delete or rename conflicts: stage 3 is the custom side, and its
+    absence is a deliberate custom deletion. Record every whole-path decision.
+    """
+    raw = subprocess.check_output(['git', '-C', str(source), 'ls-files', '-u', '-z'])
+    stages = {}
+    for entry in raw.split(b'\0'):
+        if not entry:
+            continue
+        header, path = entry.split(b'\t', 1)
+        stage = int(header.rsplit(b' ', 1)[1])
+        stages.setdefault(os.fsdecode(path), set()).add(stage)
+    decisions = []
+    for path, present in sorted(stages.items()):
+        if 3 in present:
+            run(['git', '-C', source, 'checkout-index', '--force', '--stage=3', '--', path])
+            run(['git', '-C', source, 'add', '--', path])
+            action = 'custom-version'
+        else:
+            run(['git', '-C', source, 'rm', '--quiet', '--force', '--ignore-unmatch', '--', path])
+            action = 'custom-deletion'
+        decisions.append({'path': path, 'action': action})
+    return decisions
 
 
 def resume_candidate(source, folder, custom, release, report):
@@ -267,7 +299,9 @@ def finish_candidate(source, folder, custom, release, report):
     base, upstream = report['custom_base'], report['upstream_commit']
     resolved_lock = report.get('conflict_kind') == 'workspace-dependencies'
     try:
-        reconcile_workspace_lock(source, base, custom, folder, upstream=upstream, resolved=resolved_lock)
+        reconcile_workspace_lock(source, base, custom, folder, upstream=upstream,
+                                 resolved=resolved_lock,
+                                 conflict_policy=report.get('conflict_policy', 'stop'))
     except WorkspaceLockConflict as error:
         mark_lock_conflict(source, base, upstream, custom)
         report.update(status='source_conflict', conflicts=[WORKSPACE_LOCK],
@@ -295,14 +329,18 @@ def finish_candidate(source, folder, custom, release, report):
     return source, commit
 
 
-def prepare_candidate(root, custom, release, folder, *, continuation=False):
+def prepare_candidate(root, custom, release, folder, *, continuation=False, conflict_policy='stop'):
     """Merge the fork changes relative to the recorded release, even on a different upstream lineage."""
     source = folder / 'source'
     report_path = folder / 'result.json'
+    if conflict_policy not in ('custom', 'stop'):
+        raise RuntimeError(f'Unsupported conflict policy: {conflict_policy}')
     if source.exists():
         if report_path.is_file():
             report = json.loads(report_path.read_text())
             if receipt_matches(report, custom, release):
+                if report.get('conflict_policy', 'stop') != conflict_policy:
+                    raise RuntimeError('The saved candidate uses a different conflict policy; its source was not overwritten.')
                 if report.get('status') == 'source_conflict':
                     if continuation:
                         return resume_candidate(source, folder, custom, release, report)
@@ -352,16 +390,22 @@ def prepare_candidate(root, custom, release, folder, *, continuation=False):
               'upstream_commit': upstream, 'checkout': str(source), 'installed': False,
               'resource_sha256': resource_digest(release), 'merge_format': RESUME_FORMAT,
               'staging_head': staging_head, 'staging_merge_head': staging_merge_head,
-              'customization_policy': 'personal-fork-only', **patchset}
+              'customization_policy': 'personal-fork-only', 'conflict_policy': conflict_policy,
+              **patchset}
+    strategy = ['-Xtheirs'] if conflict_policy == 'custom' else []
     merged = subprocess.run(['git', '-C', str(source), '-c', 'rerere.enabled=false',
                              '-c', 'core.hooksPath=/dev/null', '-c', 'merge.conflictStyle=diff3',
-                             'merge', '--no-commit', '--no-ff', '--no-edit', staging_merge_head],
+                             'merge', '--no-commit', '--no-ff', '--no-edit', *strategy, staging_merge_head],
                             capture_output=True, check=False)
     atomic_write(folder / 'integration.log', merged.stdout + merged.stderr)
     if merged.returncode:
         conflicts = merge_status(source)
         if not conflicts:
             raise RuntimeError(f'Git could not prepare the merge; see {folder / "integration.log"}. Nothing was installed.')
+        if conflict_policy == 'custom':
+            report['custom_priority_paths'] = resolve_custom_conflicts(source)
+            if not merge_status(source):
+                return finish_candidate(source, folder, custom, release, report)
         report.update(status='source_conflict', conflicts=conflicts, conflict_kind='git')
         write_receipt(folder, report)
         names = '\n'.join(conflicts[:12])
@@ -381,6 +425,8 @@ def pending_release(state, custom, requested, channel):
         if not RELEASE.fullmatch(tag) or (requested and tag != requested):
             continue
         if channel == 'stable' and '-alpha.' in tag:
+            continue
+        if channel == 'alpha' and '-alpha.' not in tag:
             continue
         if (report.get('custom_source') == custom
                 and report.get('customization_policy') == 'personal-fork-only'
@@ -427,6 +473,7 @@ def update(args):
         selected = (home / 'packages/standalone/current').resolve(strict=True)
         root = source_root()
         continuation = getattr(args, 'continue_update', None)
+        conflict_policy = getattr(args, 'conflicts', 'custom')
         if continuation is not None:
             custom = custom_revision(root)
             release = pending_release(state, custom, continuation, args.channel)
@@ -439,6 +486,7 @@ def update(args):
                               'selected_package': str(selected), 'installed': installed,
                               'custom_source': output(['git', '-C', root, 'rev-parse', 'HEAD']),
                               'customization_policy': 'personal-fork-only',
+                              'conflict_policy': conflict_policy,
                               'integration_evaluated': False, 'real_model_requests': 0}, indent=2))
             return
         if continuation is None:
@@ -457,9 +505,10 @@ def update(args):
         identity = release['tag_name'] + '-' + custom[:12]
         folder = state / 'updates' / identity
         if continuation is None:
-            source, commit = prepare_candidate(root, custom, release, folder)
+            source, commit = prepare_candidate(root, custom, release, folder, conflict_policy=conflict_policy)
         else:
-            source, commit = prepare_candidate(root, custom, release, folder, continuation=True)
+            source, commit = prepare_candidate(root, custom, release, folder, continuation=True,
+                                               conflict_policy=conflict_policy)
         if args.prepare_only:
             print(f'Prepared {commit} in {source}. No build was started and nothing was installed.')
             return
@@ -512,8 +561,10 @@ def main():
     parser.add_argument('--prepare-only', action='store_true', help='Integrate in a private checkout without compiling or installing')
     parser.add_argument('--continue', dest='continue_update', nargs='?', const='', metavar='RELEASE',
                         help='Resume a recorded merge or prepared candidate (optionally specify its release tag)')
-    parser.add_argument('--channel', choices=('latest', 'stable'), default='stable',
-                        help='Stable is the default; latest includes alpha releases; a downgrade is always rejected')
+    parser.add_argument('--channel', choices=('alpha', 'latest', 'stable'), default='alpha',
+                        help='Alpha is the default; latest includes stable and alpha releases; a downgrade is always rejected')
+    parser.add_argument('--conflicts', choices=('custom', 'stop'), default='custom',
+                        help='Custom is the default: your retained changes win overlapping hunks and structural conflicts; stop requires manual resolution')
     args = parser.parse_args()
     if args.check and args.continue_update is not None:
         parser.error('--check cannot be combined with --continue')

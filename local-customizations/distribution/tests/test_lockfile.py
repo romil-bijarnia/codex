@@ -59,6 +59,22 @@ class LockfileMergeTests(unittest.TestCase):
         self.assertIn('1.1.0', text)
         self.assertIn('1.2.0', text)
 
+    def test_custom_priority_preserves_custom_pin_and_unrelated_upstream_addition(self):
+        base = lock(package('engine', '1.0.0', source='registry+fixture', checksum='a' * 64))
+        custom = lock(package('engine', '1.1.0', source='registry+fixture', checksum='b' * 64))
+        upstream = lock(package('engine', '1.2.0', source='registry+fixture', checksum='c' * 64),
+                        package('upstream-feature', '2.0.0', source='registry+fixture'))
+        merged = merge_lockfile(base, custom, upstream, WORKSPACE_VERSION, ('codex-demo',),
+                                conflict_policy='custom')
+        packages = {p['name']: p for p in tomllib.loads(merged)['package']}
+        self.assertEqual(packages['engine']['version'], '1.1.0')
+        self.assertEqual(packages['engine']['checksum'], 'b' * 64)
+        self.assertEqual(packages['upstream-feature']['version'], '2.0.0')
+
+    def test_invalid_priority_is_rejected(self):
+        with self.assertRaises(ValueError):
+            merge_lockfile(lock(), lock(), lock(), WORKSPACE_VERSION, (), conflict_policy='guess')
+
     def test_non_workspace_path_package_version_is_not_normalized(self):
         base = lock(package('outside', '0.0.0'))
         custom = lock(package('outside', WORKSPACE_VERSION))

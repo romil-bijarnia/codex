@@ -5,12 +5,17 @@ release base is recorded in `distribution/manifest.json`. The native customizati
 and helpers are ordinary tracked source files. The local checkout is `$HOME/Work/codex`.
 
 Use [UPDATE.md](UPDATE.md) for the one-command `codex update` workflow: get the
-newest official stable release, replay the retained custom patches, build, check
-and select the complete package. `--channel latest` includes alpha releases.
+newest official alpha release, replay the retained custom patches with custom
+priority, build, check and select the complete package. `--channel stable`
+selects stable releases; `--channel latest` considers both channels.
 The protected behaviours and required checks are recorded in
 [distribution/retained-changes.json](distribution/retained-changes.json); the
 initial set keeps all current custom changes, including Guardian and permissions.
 Exact patches and their hashes are retained with each update candidate.
+Custom changes win overlapping hunks by default, while unrelated upstream changes
+remain. Structural custom-side resolutions are recorded. `--conflicts stop`
+retains overlaps for explicit resolution. Native build and behaviour checks remain
+mandatory before installation, including when custom priority resolves a merge.
 The manifest is the current baseline, not a permanent update ceiling.
 See [WORKFLOW.md](WORKFLOW.md) for the original pinned-source build workflow.
 The build in `distribution/` verifies the exact release tag,
