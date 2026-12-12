@@ -70,11 +70,26 @@ def installed_source_matches(root, installed, custom):
     built = installed.get('source_commit')
     if built == custom:
         return True
-    if not built or installed.get('verification_source_commit') != custom:
+    if not built:
         return False
     result = subprocess.run(['git', '-C', str(root), 'diff', '--name-only', built, custom],
                             capture_output=True, text=True)
     if result.returncode:
+        return False
+    # The dispatcher loads these directly from the published working checkout.
+    # A concurrent launcher fix must not invalidate a verified native build.
+    live = {'local-customizations/distribution/' + path for path in (
+        'bin/codex', 'bin/codex+1', 'backend.py', 'upstream_update.py', 'compatibility.py')}
+    tests = ('local-customizations/distribution/tests/', 'local-customizations/tests/')
+    if (all(path in live or path.startswith(tests) for path in result.stdout.splitlines())
+            and output(['git', '-C', root, 'rev-parse', 'HEAD']) == custom
+            and subprocess.run(['git', '-C', str(root), 'merge-base', '--is-ancestor',
+                                built, custom]).returncode == 0
+            and subprocess.run(['git', '-C', str(root), 'rev-parse', '--verify', '--quiet',
+                                f'origin/{CONFIG["source_branch"]}'], text=True,
+                               capture_output=True).stdout.strip() == custom):
+        return True
+    if installed.get('verification_source_commit') != custom:
         return False
     allowed = ('local-customizations/distribution/checks/',
                'local-customizations/distribution/tests/', 'local-customizations/tests/')

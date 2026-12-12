@@ -122,6 +122,21 @@ class UpstreamUpdateTests(unittest.TestCase):
                 updater.custom_revision(root)
             run.assert_not_called()
 
+    def test_only_live_published_launcher_changes_can_reuse_the_native_build(self):
+        root, native, _ = self.fixture()
+        launcher = root / 'local-customizations/distribution/bin/codex+1'
+        launcher.parent.mkdir()
+        launcher.write_text('new launcher')
+        updated = self.commit(root, 'Fix voice launcher')
+        receipt = {'source_commit': native}
+        self.assertFalse(updater.installed_source_matches(root, receipt, updated))
+        self.git(root, 'update-ref', 'refs/remotes/origin/main', updated)
+        self.assertTrue(updater.installed_source_matches(root, receipt, updated))
+        (root / 'native.rs').write_text('changed')
+        changed = self.commit(root, 'Native change')
+        self.git(root, 'update-ref', 'refs/remotes/origin/main', changed)
+        self.assertFalse(updater.installed_source_matches(root, receipt, changed))
+
     def test_verification_only_commit_does_not_force_native_rebuild(self):
         root, native, _ = self.fixture()
         check = root / 'local-customizations/distribution/checks/owner.py'

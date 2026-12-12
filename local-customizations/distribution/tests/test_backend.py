@@ -15,6 +15,39 @@ import backend
 from common import sha256
 
 
+class RecordedIdentityTests(unittest.TestCase):
+    def test_hidden_executable_must_match_recorded_path_contents_and_process(self):
+        try:
+            empty = backend.blake3_digest([])
+        except OSError:
+            self.skipTest('libblake3 is only required on a hardened Linux host')
+        self.assertEqual(empty.hex(), 'af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262')
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            path = home / 'packages/app-server-daemon/current/bin/codex'
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b'app')
+            pid = home / 'app-server-daemon/daemon.pid'
+            pid.parent.mkdir()
+            data = {'processIdentity': {'startTicks': 42}, 'executableIdentity': {
+                'path_digest': list(backend.blake3_digest([os.fsencode(path.resolve())])),
+                'digest': list(backend.blake3_digest([b'app']))}}
+            pid.write_text(json.dumps(data))
+            self.assertEqual(backend.recorded_executable(home, data), (path.resolve(), sha256(path)))
+            pid.write_text('{}')
+            with self.assertRaisesRegex(RuntimeError, 'changed'):
+                backend.recorded_executable(home, data)
+            path.write_bytes(b'other')
+            with self.assertRaisesRegex(RuntimeError, 'contents'):
+                backend.recorded_executable(home, data)
+            data['executableIdentity']['path_digest'] = []
+            with self.assertRaisesRegex(RuntimeError, 'path'):
+                backend.recorded_executable(home, data)
+            data.pop('processIdentity')
+            with self.assertRaisesRegex(RuntimeError, 'process identity'):
+                backend.recorded_executable(home, data)
+
+
 class BackendTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

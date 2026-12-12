@@ -24,6 +24,50 @@ def acquire_rollout_lock(home):
     return lock
 
 
+def blake3_digest(chunks):
+    """Match the Linux daemon's BLAKE3 process receipt using the system library."""
+    import ctypes as c
+    lib = c.CDLL('libblake3.so.0')
+    # The libblake3 v0 ABI uses a 1912-byte hasher with 8-byte alignment.
+    state = (c.c_uint64 * 256)()
+    digest = c.create_string_buffer(32)
+    for name, signature in [
+        ('blake3_hasher_init', [c.c_void_p]),
+        ('blake3_hasher_update', [c.c_void_p, c.c_void_p, c.c_size_t]),
+        ('blake3_hasher_finalize', [c.c_void_p, c.c_void_p, c.c_size_t]),
+    ]:
+        fn = getattr(lib, name)
+        fn.argtypes, fn.restype = signature, None
+    lib.blake3_hasher_init(state)
+    for chunk in chunks:
+        lib.blake3_hasher_update(state, chunk, len(chunk))
+    lib.blake3_hasher_finalize(state, digest, len(digest))
+    return digest.raw
+
+
+def recorded_executable(home, record):
+    """Check both identity hashes when process hardening hides /proc/PID/exe."""
+    import hashlib
+    from functools import partial
+    identity = record.get('executableIdentity') or {}
+    if not record.get('processIdentity', record.get('linuxProcessIdentity')):
+        raise RuntimeError('The daemon has no process identity.')
+    path = (home/'packages/app-server-daemon/current/bin/codex').resolve(strict=True)
+    if list(blake3_digest([os.fsencode(path)])) != identity.get('path_digest'):
+        raise RuntimeError('The managed executable path does not match the running daemon.')
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        def chunks():
+            for block in iter(partial(stream.read, 1000000), b''):
+                digest.update(block)
+                yield block
+        if list(blake3_digest(chunks())) != identity.get('digest'):
+            raise RuntimeError('The managed executable contents do not match the running daemon.')
+    if json.loads((home/'app-server-daemon/daemon.pid').read_text()) != record:
+        raise RuntimeError('The daemon changed during identity verification.')
+    return path, digest.hexdigest()
+
+
 def running_backend(home):
     """Read the loaded executable, not the selected path or a rollout receipt."""
     record = json.loads((home/'app-server-daemon/daemon.pid').read_text())
@@ -38,8 +82,11 @@ def running_backend(home):
                 or identity.get('startTicks') != int(fields[19]) or fields[0] == 'Z'):
             raise RuntimeError('The daemon PID record is stale.')
     executable = proc/'exe'
-    digest = sha256(executable)
-    path = Path(os.readlink(executable))
+    try:
+        digest = sha256(executable)
+        path = Path(os.readlink(executable))
+    except PermissionError:
+        path, digest = recorded_executable(home, record)
     source = None
     try:
         manifest = json.loads((path.parent.parent/'custom-build.json').read_text())
