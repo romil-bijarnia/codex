@@ -2,7 +2,6 @@ mod continuation_cyber_access_program;
 
 pub use continuation_cyber_access_program::ContinuationCyberAccessProgram;
 pub(crate) use continuation_cyber_access_program::PredictionSource;
-pub use continuation_cyber_access_program::prepare_prediction;
 pub(crate) use continuation_cyber_access_program::record_prediction_source;
 
 use super::step_settings::ResolvedStepSettings;
