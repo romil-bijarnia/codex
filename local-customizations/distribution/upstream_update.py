@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Bring the personal harness forward without installing bare upstream."""
 import argparse
+from collections import deque
+from contextlib import contextmanager
 import fcntl
 import json
 import os
@@ -13,7 +15,7 @@ import time
 import tomllib
 
 from common import CONFIG, REPO, api, atomic_write, output, run, sha256, source_root
-from retained_patches import record_patchset, retained_config, verify_patchset
+from retained_patches import CONFIG_PATH, record_patchset, retained_config, verify_patchset
 from compatibility import changed_files, compiler_edits, known_edits
 
 
@@ -367,8 +369,7 @@ def prepare_candidate(root, custom, release, folder, *, continuation=False, conf
                                        'The working harness is unchanged; no duplicate build was started.')
                 commit = report.get('source_commit')
                 if (commit and report.get('status') in ('prepared', 'installed')
-                        and output(['git', '-C', source, 'rev-parse', 'HEAD']) == commit
-                        and not output(['git', '-C', source, 'status', '--porcelain'])):
+                        and output(['git', '-C', source, 'rev-parse', 'HEAD']) == commit):
                     verify_patchset(folder, report)
                     pin = manifest_at(source, commit)
                     if (pin.get('upstream_release') != release['tag_name']
@@ -377,6 +378,10 @@ def prepare_candidate(root, custom, release, folder, *, continuation=False, conf
                         raise RuntimeError('The prepared candidate no longer matches its pinned release resources.')
                     if continuation and fetch_target(source, release) != report.get('upstream_commit'):
                         raise RuntimeError('The recorded upstream tag moved. The checkout was not overwritten.')
+                    if output(['git', '-C', source, 'status', '--porcelain']):
+                        if not continuation or report['status'] != 'prepared':
+                            raise RuntimeError(f'Unfinished changes in {source}. Stage the repair and use codex update --continue.')
+                        commit = resume_repair(source, folder, report)
                     return source, commit
         raise RuntimeError(f'An update checkout already exists: {source}. Its contents were not overwritten.')
     if continuation:
@@ -491,6 +496,33 @@ def apply_repairs(source, folder, report, edits, kind):
     for path, data in edits.items():
         atomic_write(source / path, data)
     run(['git', '-C', source, 'add', '--', *edits])
+    return commit_repair(source, folder, report, edits, kind)
+
+
+def resume_repair(source, folder, report):
+    """Only an explicit --continue can adopt a staged fix after a failed build."""
+    if (Path(report['checkout']).resolve() != source.resolve()
+            or merge_status(source)
+            or output(['git', '-C', source, 'diff', '--name-only'])
+            or output(['git', '-C', source, 'ls-files', '--others', '--exclude-standard'])):
+        raise RuntimeError(f'Check {source} for unresolved, unstaged or untracked changes.')
+    raw = subprocess.check_output(['git', '-C', source, 'diff', '--cached', '--raw',
+                                   '--no-renames', '-z']).split(b'\0')
+    paths = []
+    for header, name in zip(raw[::2], raw[1::2]):
+        before, after, _, _, change = header.split()
+        path = os.fsdecode(name)
+        if (change != b'M' or before != b':' + after or after not in (b'100644', b'100755')
+                or path in (MANIFEST, CONFIG_PATH)):
+            raise RuntimeError(f'Cannot resume with a new, removed, repinned or mode-changed file: {path}')
+        paths.append(path)
+    if not paths:
+        raise RuntimeError(f'No staged repair found in {source}.')
+    return commit_repair(source, folder, report, paths, 'staged')
+
+
+def commit_repair(source, folder, report, edits, kind):
+    old = report['source_commit']
     run(['git', '-C', source, 'diff', '--cached', '--check'])
     tree = output(['git', '-C', source, 'write-tree'])
     commit = commit_tree(source, tree, [old], f"Apply {kind} compatibility fixes for {report['upstream_release']}", old)
@@ -516,7 +548,7 @@ def build_candidate(source, commit, folder, report, env):
             commit = apply_repairs(source, folder, report, edits, 'recorded')
     retained &= changed_files(source, report['upstream_commit'], commit)
     while True:
-        run([sys.executable, '-B', recipe / 'build.py', 'plan', '--revision', commit, '--out', plan], env=env)
+        run_step([sys.executable, '-B', recipe / 'build.py', 'plan', '--revision', commit, '--out', plan], env=env)
         build_plan = json.loads(plan.read_text())
         build_plan.update(patchset_sha256=report['patchset_sha256'],
                           retained_behaviours=report['retained_behaviours'],
@@ -526,8 +558,8 @@ def build_candidate(source, commit, folder, report, env):
         attempt = 1 + max((int(p.name[6:]) for p in folder.glob('build-*') if p.name[6:].isdigit()), default=0)
         work = folder / f'build-{attempt}'
         try:
-            run([sys.executable, '-B', recipe / 'build.py', 'build', '--plan', plan,
-                 '--work', work, '--out', folder / 'release'], env=env)
+            run_step([sys.executable, '-B', recipe / 'build.py', 'build', '--plan', plan,
+                      '--work', work, '--out', folder / 'release'], env=env)
             return commit, work
         except subprocess.CalledProcessError:
             retries = sum(r['kind'] == 'compiler' for r in report.get('repairs', []))
@@ -539,17 +571,57 @@ def build_candidate(source, commit, folder, report, env):
             commit = apply_repairs(source, folder, report, edits, 'compiler')
 
 
-def update(args):
-    import manage
-    manage.platform_check()
-    home = Path(os.environ.get('CODEX_HOME', Path.home() / '.codex')).expanduser()
-    state = home / 'state/codex-customizations'
+def run_step(args, *, env):
+    """Stream update output and retain a bounded tail on failure."""
+    tail = deque(maxlen=160)
+    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, errors='replace', env=env) as proc:
+        for line in proc.stdout:
+            print(line, end='', flush=True)
+            tail.append(line[-2048:])
+    if proc.returncode:
+        raise subprocess.CalledProcessError(proc.returncode, args, output=''.join(tail)[-64000:])
+
+
+def redact(text):
+    text = re.sub(r'(https?://)[^/\s]+@', r'\1[redacted]@', text)
+    text = re.sub(r'(?i)(bearer\s+|(?:token|password|api[_-]?key)\s*[=:]\s*)\S+',
+                  r'\1[redacted]', text)
+    return re.sub(r'\b(?:gh[pousr]_|github_pat_|sk-)[\w-]+', '[redacted]', text)
+
+
+@contextmanager
+def update_attempt(state, args):
     state.mkdir(parents=True, exist_ok=True)
     with (state / 'update.lock').open('a') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise RuntimeError('Another codex update is running. Your working version is unchanged.')
+        progress = dict(stage='release lookup', channel=args.channel,
+                        conflict_policy=getattr(args, 'conflicts', 'custom'))
+        try:
+            yield progress
+        except Exception as error:
+            if not args.check:
+                path = state / 'last-failure.json'
+                detail = error.output if isinstance(error, subprocess.CalledProcessError) else None
+                progress.update(failed_at=time.time(), error=redact(str(error)),
+                                output=redact(detail[-64000:]) if isinstance(detail, str) else '')
+                try:
+                    atomic_write(path, json.dumps(progress, indent=2) + '\n', 0o600)
+                    print(f'Update failure details saved in {path}', file=sys.stderr)
+                except OSError as log_error:
+                    print(f'Could not save update diagnostics in {path} ({log_error})', file=sys.stderr)
+            raise
+
+
+def update(args):
+    import manage
+    manage.platform_check()
+    home = Path(os.environ.get('CODEX_HOME', Path.home() / '.codex')).expanduser()
+    state = home / 'state/codex-customizations'
+    with update_attempt(state, args) as progress:
         selected = (home / 'packages/standalone/current').resolve(strict=True)
         root = source_root()
         continuation = getattr(args, 'continue_update', None)
@@ -559,6 +631,7 @@ def update(args):
             release = pending_release(state, custom, continuation, args.channel)
         else:
             release = latest_release(args.channel)
+        progress.update(stage='source selection', release=release['tag_name'])
         installed = check_downgrade(release, selected)
         digest = resource_digest(release)
         if args.check:
@@ -587,6 +660,7 @@ def update(args):
                 return
         identity = release['tag_name'] + '-' + custom[:12]
         folder = state / 'updates' / identity
+        progress.update(stage='integration', custom_source=custom, candidate=str(folder))
         if continuation is None:
             source, commit = prepare_candidate(root, custom, release, folder, conflict_policy=conflict_policy)
         else:
@@ -595,24 +669,29 @@ def update(args):
         if args.prepare_only:
             print(f'Prepared {commit} in {source}. No build was started and nothing was installed.')
             return
+        progress['stage'] = 'updater checks'
         recipe = source / 'local-customizations/distribution'
         report = json.loads((folder / 'result.json').read_text())
         verify_patchset(folder, report)
         env = dict(os.environ, CODEX_BUILD_CACHE=str(Path.home() / '.cache/codex-upstream-update'))
-        run([sys.executable, '-B', '-m', 'unittest', 'discover', '-s', recipe / 'tests'], env=env)
+        run_step([sys.executable, '-B', '-m', 'unittest', 'discover', '-s', recipe / 'tests'], env=env)
+        progress['stage'] = 'build and package checks'
         commit, work = build_candidate(source, commit, folder, report, env)
+        progress['stage'] = 'package verification'
         manifest = folder / 'release/release-manifest.json'
         result = json.loads(manifest.read_text())
         verify_build_checks(result, report, commit)
         verify_patchset(folder, report)
+        progress['stage'] = 'publication'
         # Publication is a normal fast-forward push; never force-push over new work.
-        run(['git', '-C', source, 'push', 'origin', f'{commit}:refs/heads/{CONFIG["source_branch"]}'])
+        run_step(['git', '-C', source, 'push', 'origin', f'{commit}:refs/heads/{CONFIG["source_branch"]}'], env=env)
+        progress['stage'] = 'installation'
         package = work / 'official'
         metadata = list(package.rglob('codex-package.json'))
         if len(metadata) != 1:
             raise RuntimeError('The verified package layout is ambiguous. Nothing was installed.')
-        run([sys.executable, '-B', recipe / 'manage.py', 'install-package',
-             '--package', metadata[0].parent, '--manifest', manifest], env=env)
+        run_step([sys.executable, '-B', recipe / 'manage.py', 'install-package',
+                  '--package', metadata[0].parent, '--manifest', manifest], env=env)
         report = json.loads((folder / 'result.json').read_text())
         report.update(status='installed', installed=True, manifest=str(manifest))
         atomic_write(folder / 'result.json', json.dumps(report, indent=2) + '\n')
@@ -631,7 +710,7 @@ def main():
     parser.add_argument('--check', action='store_true', help='Show the latest release and selected custom build; do not integrate, compile or install')
     parser.add_argument('--prepare-only', action='store_true', help='Integrate in a private checkout without compiling or installing')
     parser.add_argument('--continue', dest='continue_update', nargs='?', const='', metavar='RELEASE',
-                        help='Resume a recorded merge or prepared candidate (optionally specify its release tag)')
+                        help='Resume a recorded merge or a prepared build with staged repairs (optionally specify its release tag)')
     parser.add_argument('--channel', choices=('alpha', 'latest', 'stable'), default='alpha',
                         help='Alpha is the default; latest includes stable and alpha releases; a downgrade is always rejected')
     parser.add_argument('--conflicts', choices=('custom', 'stop'), default='custom',

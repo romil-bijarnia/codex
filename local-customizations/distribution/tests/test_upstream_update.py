@@ -421,6 +421,42 @@ class UpstreamUpdateTests(unittest.TestCase):
     def test_failed_build_keeps_working_installation(self):
         self.exercise_pipeline(failure='build')
 
+    def test_failed_build_can_resume_with_one_staged_fix(self):
+        self.exercise_pipeline(failure='fix-and-resume')
+
+    def test_build_diagnostic_is_private_bounded_and_survives_check(self):
+        args = SimpleNamespace(channel='alpha', check=False)
+        script = self.home / 'broken.py'
+        script.write_text("import sys\nprint('line\\n' * 500)\n"
+                          "print('build failed: Bearer private-value', file=sys.stderr)\n"
+                          "sys.exit(1)\n")
+        with self.assertRaises(subprocess.CalledProcessError), \
+             contextlib.redirect_stdout(io.StringIO()), updater.update_attempt(self.home, args):
+            updater.run_step([sys.executable, '-u', script], env=None)
+        path = self.home / 'last-failure.json'
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        data = json.loads(path.read_text())
+        self.assertNotIn('private-value', path.read_text())
+        self.assertIn('build failed', data['output'])
+        self.assertLessEqual(len(data['output'].splitlines()), 160)
+        args.check = True
+        with self.assertRaises(RuntimeError), updater.update_attempt(self.home, args):
+            raise RuntimeError('transient check failed')
+        self.assertEqual(json.loads(path.read_text()), data)
+
+    def test_prepared_checkout_rejects_unstaged_or_repinned_fixes(self):
+        root, custom, _ = self.fixture()
+        folder = self.home / 'candidate'
+        source, commit = self.prepare(root, custom, folder)
+        pin = source / updater.MANIFEST
+        pin.write_text('{}')
+        with self.assertRaisesRegex(RuntimeError, 'unstaged'):
+            self.prepare(root, custom, folder, continuation=True)
+        self.git(source, 'add', updater.MANIFEST)
+        with self.assertRaisesRegex(RuntimeError, 'repinned'):
+            self.prepare(root, custom, folder, continuation=True)
+        self.assertEqual(self.git(source, 'rev-parse', 'HEAD'), commit)
+
     def test_failed_source_publication_keeps_working_installation(self):
         self.exercise_pipeline(failure='push')
 
@@ -460,8 +496,8 @@ class UpstreamUpdateTests(unittest.TestCase):
                 plan.write_text(json.dumps({'source_commit': args[args.index('--revision') + 1]}))
             elif 'build' in args:
                 steps.append('build-and-behaviour-checks')
-                if failure == 'build':
-                    raise subprocess.CalledProcessError(1, args)
+                if failure == 'build' or (failure == 'fix-and-resume' and steps.count('plan') == 1):
+                    raise subprocess.CalledProcessError(1, args, output='broken native.rs')
                 plan = json.loads(Path(args[args.index('--plan') + 1]).read_text())
                 if repair:
                     work = Path(args[args.index('--work') + 1])
@@ -503,6 +539,7 @@ class UpstreamUpdateTests(unittest.TestCase):
              patch.object(updater, 'latest_release', return_value=self.release), \
              patch.object(updater, 'source_root', return_value=root), \
              patch.object(updater, 'custom_revision', return_value=custom), \
+             patch.object(updater, 'run_step', side_effect=mechanical_step), \
              patch.object(updater, 'run', side_effect=mechanical_step), \
              contextlib.redirect_stdout(io.StringIO()):
             args = SimpleNamespace(channel='stable', check=False, prepare_only=False)
@@ -513,6 +550,26 @@ class UpstreamUpdateTests(unittest.TestCase):
                 self.assertNotIn('install', steps)
                 if failure != 'push':
                     self.assertNotIn('push', steps)
+                if failure == 'fix-and-resume':
+                    state = home / 'state/codex-customizations'
+                    failed = json.loads((state / 'last-failure.json').read_text())
+                    self.assertEqual(failed['stage'], 'build and package checks')
+                    self.assertIn('broken native.rs', failed['output'])
+                    folder = Path(failed['candidate'])
+                    source = folder / 'source'
+                    target = source / 'native.rs'
+                    target.write_text(target.read_text() + 'compatibility fix\n')
+                    self.git(source, 'add', 'native.rs')
+                    args.continue_update = failed['release']
+                    args.channel = 'alpha'
+                    with patch.object(updater, 'api', return_value=self.release):
+                        updater.update(args)
+                    result = json.loads((folder / 'result.json').read_text())
+                    self.assertEqual(result['repairs'][0]['kind'], 'staged')
+                    self.assertTrue(result['installed'])
+                    self.assertEqual(steps, ['updater-checks', 'plan', 'build-and-behaviour-checks'] * 2
+                                     + ['push', 'install'])
+                    self.assertIn('compatibility fix', (root / 'native.rs').read_text())
             else:
                 updater.update(args)
                 build_steps = ['plan', 'build-and-behaviour-checks'] * (2 if repair else 1)
