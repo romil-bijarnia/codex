@@ -16,6 +16,21 @@ from common import sha256
 
 
 class RecordedIdentityTests(unittest.TestCase):
+    def test_overlay_uses_real_daemon_home_only_for_shared_state(self):
+        with tempfile.TemporaryDirectory() as folder:
+            shared = Path(folder).resolve()
+            overlay = shared / 'overlay'
+            overlay.mkdir()
+            self.assertEqual(backend.daemon_home(overlay), overlay)
+            for name in ('app-server-daemon', 'app-server-control', 'packages', 'state'):
+                (shared / name).mkdir()
+                (overlay / name).symlink_to(shared / name)
+            self.assertEqual(backend.daemon_home(overlay), shared)
+            (overlay / 'packages').unlink()
+            (overlay / 'packages').mkdir()
+            with self.assertRaisesRegex(RuntimeError, 'separate packages'):
+                backend.daemon_home(overlay)
+
     def test_hidden_executable_must_match_recorded_path_contents_and_process(self):
         try:
             empty = backend.blake3_digest([])

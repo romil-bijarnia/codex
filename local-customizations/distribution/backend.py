@@ -132,10 +132,22 @@ def active_threads(socket_path):
         os.close(directory)
 
 
+def daemon_home(home):
+    # The CLI overlay shares a daemon. Its state link cannot itself be a socket directory.
+    state = home / 'app-server-daemon'
+    if not state.is_symlink():
+        return home
+    shared = state.resolve(strict=True).parent
+    for name in ('app-server-daemon', 'app-server-control', 'packages', 'state'):
+        if not (home / name).samefile(shared / name):
+            raise RuntimeError(f'Cannot switch daemon homes with separate {name} directories.')
+    return shared
+
+
 def rollout(package, home, inspect=False):
     state = home/'state/codex-customizations/backend.json'
     env = {k:v for k,v in os.environ.items() if not k.startswith(('CODEX_','OPENAI_','CHATGPT_'))}
-    env['CODEX_HOME'] = str(home)
+    env['CODEX_HOME'] = str(daemon_home(home))
     def report(status, **extra):
         atomic_write(state,json.dumps(dict(status=status,package=str(package),source_commit=manifest.get('source_commit'),pid=os.getpid(),expected_sha256=expected,**extra),indent=2)+'\n')
     idle = None
