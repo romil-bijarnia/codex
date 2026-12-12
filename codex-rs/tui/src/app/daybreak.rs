@@ -1,6 +1,7 @@
 //! Select Daybreak Blue at Extra high for this thread without changing launch defaults.
 
 use super::*;
+use super::model_defaults::ModelSelectionScope;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::turn_input::CyberAccessProgram;
 
@@ -83,8 +84,14 @@ impl App {
         {
             return true;
         }
-        self.select_session_model(app_server, model.clone(), effort.clone(), None)
-            .await;
+        self.select_session_model(
+            app_server,
+            model.clone(),
+            effort.clone(),
+            None,
+            ModelSelectionScope::Session,
+        )
+        .await;
         self.chat_widget.current_model() == model
             && self.chat_widget.effective_reasoning_effort() == effort
     }

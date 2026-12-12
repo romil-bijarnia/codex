@@ -28,7 +28,12 @@ fn user_defaults(config: &Config, save: Option<&str>) -> bool {
     config.model_provider_id == OPENAI_PROVIDER_ID
         && provider.is_some_and(|p| p.is_openai() && p.base_url.is_none())
         && config.model_catalog.is_none()
-        && !stack.requirements().auto_review_required_for_model(ASTRA)
+        // ASTRA is a canonical slug, so no provider alias expansion is needed.
+        && !stack
+            .requirements()
+            .auto_review_required_models
+            .as_ref()
+            .is_some_and(|models| models.value.contains(ASTRA))
         && !managed.is_some_and(|d| d.model.is_some() || d.model_reasoning_effort.is_some())
         && (save != Some(ASTRA) || managed.is_none())
         && stack.layers_high_to_low().all(|l| {
