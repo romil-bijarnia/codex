@@ -39,5 +39,9 @@
     "steering",
     "daybreak-defaults",
     "fork-window"
+  ],
+  "compatibility_commits": [
+    "0bfc3708cd4c7890aba87c98532d53693f0eb659",
+    "afda46b51a92ae5f52341f3f35b5d29ed2cebc9b"
   ]
 }

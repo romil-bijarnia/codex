@@ -12,6 +12,7 @@ import sys
 import tarfile
 
 from common import ROOT, CONFIG, REPO, TARGET, api, atomic_write, output, release_tag, run, sha256, source_revision, source_root, release_pin as stable_release_pin, package_version as stable_package_version
+from compatibility import build_with_diagnostics
 from voice import VOICE_CHECK, assemble_voice_resources, check_voice_runtime, verify_voice_resources
 from voice_build import build_voice_host
 
@@ -211,7 +212,7 @@ def build(work, build_plan, output_dir):
         command += ['-p', project, '--bin', binary]
     source_times(source, restore=True)
     try:
-        run(command, cwd=source / 'codex-rs', env=env)
+        build_with_diagnostics(command, source / 'codex-rs', env, work)
         helper = build_voice_host(source, package, env, work)
     finally:
         source_times(source)

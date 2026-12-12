@@ -55,8 +55,9 @@ class UpstreamUpdateTests(unittest.TestCase):
         nested = root / 'local-customizations/distribution';nested.mkdir(parents=True)
         manifest = dict(common.CONFIG, upstream_commit=base)
         (nested / 'manifest.json').write_text(json.dumps(manifest))
-        (nested / 'retained-changes.json').write_text(
-            (common.ROOT / 'retained-changes.json').read_text())
+        rules = json.loads((common.ROOT / 'retained-changes.json').read_text())
+        rules.pop('compatibility_commits', None)  # The fixture has its own git history.
+        (nested / 'retained-changes.json').write_text(json.dumps(rules))
         (root / 'custom_tool.rs').write_text('additional interface\n')
         local_lines = list(old);local_lines[3] = 'custom permission behaviour\n'
         (root / 'native.rs').write_text(''.join(local_lines))
@@ -393,6 +394,9 @@ class UpstreamUpdateTests(unittest.TestCase):
     def test_one_update_runs_patch_build_check_publish_install_in_order(self):
         self.exercise_pipeline()
 
+    def test_compiler_repair_replans_before_checks_and_install(self):
+        self.exercise_pipeline(repair=True)
+
     def test_failed_protection_check_keeps_working_installation(self):
         self.exercise_pipeline(failure='missing-check')
 
@@ -405,8 +409,13 @@ class UpstreamUpdateTests(unittest.TestCase):
     def test_failed_source_publication_keeps_working_installation(self):
         self.exercise_pipeline(failure='push')
 
-    def exercise_pipeline(self, failure=None):
+    def exercise_pipeline(self, failure=None, repair=False):
         root, custom, _ = self.fixture()
+        if repair:
+            target = root / 'codex-rs/cli/src/main.rs'
+            target.parent.mkdir(parents=True)
+            target.write_text('fn old() {}\n')
+            custom = self.commit(root, 'Retain local CLI')
         home = self.home / 'profile'
         old = home / 'packages/standalone/releases/old'
         old.mkdir(parents=True)
@@ -439,6 +448,19 @@ class UpstreamUpdateTests(unittest.TestCase):
                 if failure == 'build':
                     raise subprocess.CalledProcessError(1, args)
                 plan = json.loads(Path(args[args.index('--plan') + 1]).read_text())
+                if repair:
+                    work = Path(args[args.index('--work') + 1])
+                    if steps.count('build-and-behaviour-checks') == 1:
+                        target = work / 'source/codex-rs/cli/src/main.rs'
+                        target.parent.mkdir(parents=True)
+                        target.write_text('fn old() {}\n')
+                        span = dict(file_name='cli/src/main.rs', byte_start=3, byte_end=6,
+                                    suggestion_applicability='MachineApplicable', suggested_replacement='new')
+                        errors = [dict(level='error', children=[dict(spans=[span])])]
+                        (work / 'compiler-errors.json').write_text(json.dumps(errors))
+                        raise subprocess.CalledProcessError(1, args)
+                    self.assertEqual((work.parent / 'source/codex-rs/cli/src/main.rs').read_text(), 'fn new() {}\n')
+                    self.assertEqual(self.git(work.parent / 'source', 'rev-parse', 'HEAD'), plan['source_commit'])
                 result = dict(plan, real_model_requests=0,
                               check_suites=list(plan['required_custom_checks']))
                 if failure == 'missing-check':
@@ -478,8 +500,8 @@ class UpstreamUpdateTests(unittest.TestCase):
                     self.assertNotIn('push', steps)
             else:
                 updater.update(args)
-                self.assertEqual(steps, ['updater-checks', 'plan', 'build-and-behaviour-checks',
-                                         'push', 'install'])
+                build_steps = ['plan', 'build-and-behaviour-checks'] * (2 if repair else 1)
+                self.assertEqual(steps, ['updater-checks', *build_steps, 'push', 'install'])
                 self.assertNotEqual(selected.resolve(), old)
                 report = json.loads(next((home / 'state/codex-customizations/updates').glob('*/result.json')).read_text())
                 self.assertTrue(report['installed'])
