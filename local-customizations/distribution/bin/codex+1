@@ -133,6 +133,11 @@ def prepare_config_home():
     CONFIG_HOME.mkdir(parents=True, exist_ok=True, mode=0o700)
     CONFIG_HOME.chmod(0o700)
 
+    # A second local client can create its own metadata DB before either
+    # launcher sees the other. Keep each private SQLite family together,
+    # including sidecars that are only present while one client is running.
+    metadata = CONFIG_HOME / 'turn_metadata_1.sqlite'
+    private_metadata = not metadata.is_symlink() and metadata.is_file()
     for source in source_home.iterdir():
         if source.name in ('config.toml', 'bin'):
             continue
@@ -141,11 +146,18 @@ def prepare_config_home():
             if destination.resolve(strict=False) == source.resolve(strict=False):
                 continue
             raise RuntimeError(f'{command_label()} shared-state link changed: {destination}')
+        if private_metadata and source.name in (
+            metadata.name, metadata.name + '-shm', metadata.name + '-wal', metadata.name + '-journal'
+        ) and (not destination.exists() or destination.is_file()):
+            continue
         if destination.exists():
             # The picker atomically replaces its JSON symlink when saving a
             # selection. Its regular data/lock files can legitimately be local;
             # retain them without merging histories or replacing a live lock.
-            if source.name in ('mention_usage.json', 'mention_usage.lock') and destination.is_file():
+            if destination.is_file() and source.name in (
+                'mention_usage.json', 'mention_usage.lock',
+                'slash_command_usage.json', 'slash_command_usage.lock',
+            ):
                 continue
             if source.name == 'session_index.jsonl' and repair_legacy_session_index(source, destination):
                 continue

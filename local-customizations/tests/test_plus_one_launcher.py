@@ -58,7 +58,8 @@ class PlusOneLauncherTests(unittest.TestCase):
 
     def test_existing_picker_files_are_preserved_without_content_validation(self):
         for name, content in [('mention_usage.json', ''), ('mention_usage.json', 'malformed'),
-                              ('mention_usage.lock', '')]:
+                              ('mention_usage.lock', ''), ('slash_command_usage.json', '{}'),
+                              ('slash_command_usage.lock', '')]:
             with self.subTest(name=name, content=content), tempfile.TemporaryDirectory() as temporary:
                 launcher = load_launcher()
                 root = Path(temporary)
@@ -77,6 +78,26 @@ class PlusOneLauncherTests(unittest.TestCase):
                 self.assertEqual(local.read_text(), content)
                 self.assertEqual(local.stat().st_ino, inode)
                 self.assertEqual(source.read_text(), 'shared contents')
+
+    def test_private_turn_metadata_does_not_link_shared_sidecars(self):
+        launcher = load_launcher()
+        with tempfile.TemporaryDirectory() as temporary:
+            shared = Path(temporary) / 'shared'
+            shared.mkdir()
+            launcher.shared_home = lambda: shared
+            launcher.ROOT = Path(temporary) / 'overlay'
+            home = launcher.CONFIG_HOME = launcher.ROOT / 'home'
+            home.mkdir(parents=True)
+            db = 'turn_metadata_1.sqlite'
+            (home / db).write_bytes(b'local db')
+            (home / (db + '-wal')).write_bytes(b'local wal')
+            for suffix in ('', '-wal', '-shm'):
+                (shared / (db + suffix)).write_bytes(b'shared')
+            launcher.prepare_config_home()
+            self.assertEqual((home / db).read_bytes(), b'local db')
+            self.assertEqual((home / (db + '-wal')).read_bytes(), b'local wal')
+            self.assertFalse((home / (db + '-shm')).exists())
+            self.assertEqual((shared / db).read_bytes(), b'shared')
 
     def test_picker_exception_preserves_other_state_and_link_guards(self):
         for name, kind in [('auth.json', 'file'), ('mention_usage.json', 'directory'),
