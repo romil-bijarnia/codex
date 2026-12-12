@@ -1606,6 +1606,7 @@ impl AppServerSession {
         &mut self,
         local_settings: &LocalSettings,
         config: Config,
+        parent_permissions: Option<&ConfirmedPermissions>,
         thread_id: ThreadId,
         selected_profile: Option<&PermissionProfileSelection>,
     ) -> Result<AppServerStartedThread> {
@@ -1619,9 +1620,7 @@ impl AppServerSession {
             ForkPresentation::ExternalProcess,
             selected_profile,
             ForkPermissionMode::InheritSaved,
-            ForkConfigSource::Session {
-                workspace_roots: None,
-            },
+            ForkConfigSource::Session(parent_permissions),
         )
         .await
     }

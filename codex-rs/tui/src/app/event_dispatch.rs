@@ -920,12 +920,16 @@ impl App {
                     fork_config.model_reasoning_effort =
                         self.chat_widget.current_reasoning_effort();
                     let selected_profile = self.selected_server_profile(thread_id);
+                    // A locked view must rely on the server's saved parent settings.
+                    let parent_permissions = self.chat_widget.fork_parent_permissions()
+                        .filter(|_| !from_locked_thread);
                     let open_in_window = !from_agents_overview && !from_locked_thread
                         && self.config.codex_home.join("bin/codex-fork-window").is_file();
                     let fork_result = if open_in_window && matches!(self.app_server_target, AppServerTarget::Embedded) {
                         app_server.fork_thread_for_external_process(
                             &self.local_settings,
                             fork_config,
+                            parent_permissions.as_ref(),
                             thread_id,
                             selected_profile.as_ref(),
                         ).await
@@ -933,7 +937,7 @@ impl App {
                         app_server.fork_thread_at(
                             &self.local_settings,
                             fork_config,
-                            app_server.uses_remote_workspace().then(|| self.chat_widget.session_workspace_roots()),
+                            parent_permissions.as_ref(),
                             thread_id,
                             /*last_turn_id*/ None,
                             /*before_turn_id*/ None,
@@ -941,7 +945,7 @@ impl App {
                             selected_profile.as_ref(),
                         ).await
                     };
-                    match fork_result {
+                    match self.accept_primary_session(app_server, fork_result).await {
                         Ok(mut forked) => {
                             let retained_input = from_locked_thread
                                 .then(|| self.chat_widget.capture_thread_input_state())

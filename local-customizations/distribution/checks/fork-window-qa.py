@@ -28,7 +28,7 @@ def sessions(profile):
     return result
 
 
-def assert_parent_recorded(path, message):
+def assert_message_recorded(path, message):
     with path.open() as stream:
         records = [json.loads(line) for line in stream]
     assert any(record.get("type") == "response_item"
@@ -37,7 +37,7 @@ def assert_parent_recorded(path, message):
                and any(part.get("type") == "input_text"
                        and part.get("text") == message
                        for part in record["payload"].get("content", []))
-               for record in records), "The original chat did not receive the next message"
+               for record in records), "The selected chat did not receive the next message"
 
 
 def main():
@@ -146,8 +146,29 @@ trust_level = "trusted"
             term.wait(message)
             term.wait("DAYBREAK_QA_OK")
             term.read(.5)
-            assert_parent_recorded(source_path, message)
+            assert_message_recorded(source_path, message)
             checks.append(f"{phase}: child saved, helper called once, parent remains usable")
+        # Without a window helper, the same parent must fork in place and route
+        # subsequent input to the child. This exercises the other session API.
+        helper.unlink()
+        before = sessions(profile)
+        term.command("/fork")
+        term.wait("Fork created. You can continue here.", timeout=35)
+        after = sessions(profile)
+        children = set(after) - set(before)
+        assert len(children) == 1, children
+        child = children.pop()
+        child_path, metadata = after[child]
+        assert metadata.get("forked_from_id") == source, metadata
+        term.wait(child)
+        message = "child after in-place fork"
+        term.command(message)
+        term.wait(message)
+        term.wait("DAYBREAK_QA_OK")
+        term.read(.5)
+        assert_message_recorded(child_path, message)
+        assert message not in source_path.read_text(), "Child input went to the original chat"
+        checks.append("in-place fork selected its child and routed the next message only there")
         report = {"passed": checks, "real_model_requests": 0,
                   "gui_required": False, "binary": str(executable)}
         (output / "results.json").write_text(json.dumps(report, indent=2) + "\n")
