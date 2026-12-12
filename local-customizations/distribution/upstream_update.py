@@ -13,7 +13,8 @@ import time
 import tomllib
 
 from common import CONFIG, REPO, api, atomic_write, output, run, sha256, source_root
-from retained_patches import record_patchset, verify_patchset
+from retained_patches import record_patchset, retained_config, verify_patchset
+from compatibility import changed_files, compiler_edits, known_edits
 
 
 RELEASE = re.compile(r'rust-v(\d+)\.(\d+)\.(\d+)(?:-alpha\.(\d+(?:\.\d+)*))?')
@@ -459,6 +460,70 @@ def verify_build_checks(result, report, commit):
                            + '. Nothing was installed.')
 
 
+def apply_repairs(source, folder, report, edits, kind):
+    """Commit only the verified port, leaving the selected CLI and source checkout alone."""
+    old = report['source_commit']
+    verify_patchset(folder, report)
+    if (not edits or output(['git', '-C', source, 'rev-parse', 'HEAD']) != old
+            or output(['git', '-C', source, 'status', '--porcelain'])):
+        raise RuntimeError('The update checkout changed before the repair. Nothing was installed.')
+    for path in edits:
+        target = source / path
+        if (not target.is_file() or target.resolve() != source.resolve() / path
+                or not target.resolve().is_relative_to(source.resolve())
+                or not output(['git', '-C', source, 'ls-tree', old, '--', path]).startswith('100644 blob ')):
+            raise RuntimeError(f'Unexpected compatibility target: {path}')
+    for path, data in edits.items():
+        atomic_write(source / path, data)
+    run(['git', '-C', source, 'add', '--', *edits])
+    run(['git', '-C', source, 'diff', '--cached', '--check'])
+    tree = output(['git', '-C', source, 'write-tree'])
+    commit = commit_tree(source, tree, [old], f"Apply {kind} compatibility fixes for {report['upstream_release']}", old)
+    run(['git', '-C', source, 'update-ref', 'HEAD', commit, old])
+    report.setdefault('integration_commit', old)
+    report.setdefault('compatibility_commits', []).append(commit)
+    report.setdefault('repairs', []).append(dict(kind=kind, paths=sorted(edits), commit=commit))
+    report['source_commit'] = commit
+    write_receipt(folder, report)
+    print(f'Applied {kind} fixes in {len(edits)} files. Verifying {commit[:12]}.', flush=True)
+    return commit
+
+
+def build_candidate(source, commit, folder, report, env):
+    recipe = source / 'local-customizations/distribution'
+    plan = folder / 'plan.json'
+    retained = changed_files(source, report['custom_base'], report['custom_source'])
+    # A rename or deletion is never recreated by an automatic compiler fix.
+    automatic = report.get('conflict_policy') == 'custom'
+    if automatic:
+        edits = known_edits(source, commit, report['custom_source'], retained)
+        if edits:
+            commit = apply_repairs(source, folder, report, edits, 'recorded')
+    retained &= changed_files(source, report['upstream_commit'], commit)
+    while True:
+        run([sys.executable, '-B', recipe / 'build.py', 'plan', '--revision', commit, '--out', plan], env=env)
+        build_plan = json.loads(plan.read_text())
+        build_plan.update(patchset_sha256=report['patchset_sha256'],
+                          retained_behaviours=report['retained_behaviours'],
+                          required_custom_checks=report['required_checks'])
+        atomic_write(plan, json.dumps(build_plan, indent=2) + '\n')
+        print('Building and testing your custom harness locally. This makes no model requests.', flush=True)
+        attempt = 1 + max((int(p.name[6:]) for p in folder.glob('build-*') if p.name[6:].isdigit()), default=0)
+        work = folder / f'build-{attempt}'
+        try:
+            run([sys.executable, '-B', recipe / 'build.py', 'build', '--plan', plan,
+                 '--work', work, '--out', folder / 'release'], env=env)
+            return commit, work
+        except subprocess.CalledProcessError:
+            retries = sum(r['kind'] == 'compiler' for r in report.get('repairs', []))
+            if not automatic or retries >= 2:
+                raise
+            edits = compiler_edits(source, work, retained)
+            if not edits:
+                raise
+            commit = apply_repairs(source, folder, report, edits, 'compiler')
+
+
 def update(args):
     import manage
     manage.platform_check()
@@ -482,11 +547,14 @@ def update(args):
         installed = check_downgrade(release, selected)
         digest = resource_digest(release)
         if args.check:
+            behaviours, checks = retained_config(root, 'HEAD')
             print(json.dumps({'upstream_release': release['tag_name'], 'resource_sha256': digest,
                               'selected_package': str(selected), 'installed': installed,
                               'custom_source': output(['git', '-C', root, 'rev-parse', 'HEAD']),
                               'customization_policy': 'personal-fork-only',
                               'conflict_policy': conflict_policy,
+                              'retained_behaviours': behaviours, 'required_checks': checks,
+                              'automatic_repairs': conflict_policy == 'custom',
                               'integration_evaluated': False, 'real_model_requests': 0}, indent=2))
             return
         if continuation is None:
@@ -517,19 +585,7 @@ def update(args):
         verify_patchset(folder, report)
         env = dict(os.environ, CODEX_BUILD_CACHE=str(Path.home() / '.cache/codex-upstream-update'))
         run([sys.executable, '-B', '-m', 'unittest', 'discover', '-s', recipe / 'tests'], env=env)
-        plan = folder / 'plan.json'
-        # Use the candidate's recipe and source pin, never the old installer's baseline.
-        run([sys.executable, '-B', recipe / 'build.py', 'plan', '--revision', commit, '--out', plan], env=env)
-        build_plan = json.loads(plan.read_text())
-        build_plan.update(patchset_sha256=report['patchset_sha256'],
-                          retained_behaviours=report['retained_behaviours'],
-                          required_custom_checks=report['required_checks'])
-        atomic_write(plan, json.dumps(build_plan, indent=2) + '\n')
-        print('Building and testing your custom harness locally. This makes no model requests.', flush=True)
-        attempt = len(list(folder.glob('build-*'))) + 1
-        work = folder / f'build-{attempt}'
-        run([sys.executable, '-B', recipe / 'build.py', 'build', '--plan', plan,
-             '--work', work, '--out', folder / 'release'], env=env)
+        commit, work = build_candidate(source, commit, folder, report, env)
         manifest = folder / 'release/release-manifest.json'
         result = json.loads(manifest.read_text())
         verify_build_checks(result, report, commit)

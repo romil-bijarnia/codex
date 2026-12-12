@@ -4,6 +4,24 @@
 codex update
 ```
 
+The plain command uses the alpha channel and gives every committed fork change
+priority in overlapping hunks. Run `codex update --check` to see the release,
+retained behaviours and required checks. No model call is needed.
+
+The updater also handles compatibility repairs in its private checkout. The
+`compatibility_commits` list in `retained-changes.json` names reviewed Git commits.
+It can reuse a fix when the merged file matches the original input exactly and the
+personal branch still has the exact reviewed result. A newer personal edit wins.
+For a new Rust error it accepts only unambiguous `MachineApplicable` suggestions
+in retained Rust files, records each repair in Git and replans the build with the
+new source hash. It allows two compiler repair rounds per candidate. Warnings,
+ambiguous fixes and test failures cannot authorize an installation.
+
+An incompatible API can still require a new port. On failure the existing CLI
+stays selected. The private candidate's `result.json` records automatic edits.
+Use `--conflicts stop` to disable automatic repairs and inspect conflicts yourself.
+
+
 This one command gets the newest official alpha release, reapplies the retained
 custom changes with custom priority, builds and checks the complete package,
 publishes the verified source and selects the new CLI. These steps make no model

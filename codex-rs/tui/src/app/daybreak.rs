@@ -1,6 +1,7 @@
 //! Select Daybreak Blue at Extra high for this thread without changing launch defaults.
 
 use super::*;
+use super::model_defaults::ModelSelectionScope;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::turn_input::CyberAccessProgram;
 
@@ -83,8 +84,14 @@ impl App {
         {
             return true;
         }
-        self.select_session_model(app_server, model.clone(), effort.clone(), None)
-            .await;
+        self.select_session_model(
+            app_server,
+            model.clone(),
+            effort.clone(),
+            None,
+            ModelSelectionScope::Session,
+        )
+        .await;
         self.chat_widget.current_model() == model
             && self.chat_widget.effective_reasoning_effort() == effort
     }
@@ -277,11 +284,6 @@ impl App {
             }
         }
         self.chat_widget.set_daybreak_enabled(enabled);
-        if self.primary_thread_id == Some(thread_id)
-            && let Some(session) = self.primary_session_configured.as_mut()
-        {
-            session.daybreak_enabled = enabled;
-        }
         if let Some(channel) = self.threads.thread_event_channels.get(&thread_id) {
             let mut store = channel.store.lock().await;
             if let Some(session) = store.session.as_mut() {
