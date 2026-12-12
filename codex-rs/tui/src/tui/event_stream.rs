@@ -631,12 +631,7 @@ impl<S: EventSource + Default + Unpin> TuiEventStream<S> {
         }
     }
 
-impl<S: EventSource + Default + Unpin> Unpin for TuiEventStream<S> {}
-
-impl<S: EventSource + Default + Unpin> Stream for TuiEventStream<S> {
-    type Item = TuiEvent;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    fn poll_input(&mut self, cx: &mut Context<'_>) -> Poll<Option<TerminalInput>> {
         // Consume ready wheel input before drawing intermediate positions, while
         // allowing a pending frame through during a sustained stream of input.
         const MAX_WHEEL_EVENTS_PER_FRAME: usize = 64;
@@ -646,19 +641,24 @@ impl<S: EventSource + Default + Unpin> Stream for TuiEventStream<S> {
         };
         self.poll_draw_first = !self.poll_draw_first;
 
+        let poll_draw = |stream: &mut Self, cx: &mut Context<'_>| {
+            stream
+                .poll_draw_event(cx)
+                .map(|event| event.map(TerminalInput::Event))
+        };
         let result = if draw_first {
-            match self.poll_draw_event(cx) {
+            match poll_draw(self, cx) {
                 Poll::Pending => self.poll_crossterm_event(cx),
                 ready => ready,
             }
         } else {
             match self.poll_crossterm_event(cx) {
-                Poll::Pending => self.poll_draw_event(cx),
+                Poll::Pending => poll_draw(self, cx),
                 ready => ready,
             }
         };
         if let Poll::Ready(Some(event)) = &result {
-            if matches!(event, TuiEvent::Mouse(mouse) if matches!(
+            if matches!(event, TerminalInput::Event(TuiEvent::Mouse(mouse)) if matches!(
                 mouse.kind,
                 crossterm::event::MouseEventKind::ScrollUp
                     | crossterm::event::MouseEventKind::ScrollDown
@@ -666,7 +666,7 @@ impl<S: EventSource + Default + Unpin> Stream for TuiEventStream<S> {
                 self.wheel_events_since_draw = self.wheel_events_since_draw.saturating_add(1);
             } else {
                 self.wheel_events_since_draw = 0;
-                if matches!(event, TuiEvent::Draw) {
+                if matches!(event, TerminalInput::Event(TuiEvent::Draw)) {
                     self.poll_draw_first = false;
                 }
             }

@@ -165,13 +165,16 @@ impl ChatWidget {
         if self.has_misalignment_policy_violation() {
             return (false, None);
         }
-        self.empty_state_animation.borrow_mut().dismiss();
+        self.dismiss_turn_welcome(/*replay_kind*/ None);
+        let submission_blocked = !self.app_event_tx.view_focused()
+            || self.input_queue.rate_limit_recovery_pending
+            || (self.daybreak_refresh_pending && !self.turn_lifecycle.agent_turn_running)
+            || self.pending_image_submission.is_some()
+            || self.safety_recourse.is_some();
         if self.config.features.enabled(Feature::SteerOnly)
             && (self.thread_stream_disconnected
                 || !self.is_session_configured()
-                || self.input_queue.rate_limit_recovery_pending
-                || self.pending_image_submission.is_some()
-                || self.safety_recourse.is_some())
+                || submission_blocked)
         {
             self.restore_user_message_to_composer(user_message_for_restore(
                 user_message,
@@ -180,10 +183,7 @@ impl ChatWidget {
             self.refresh_pending_input_preview();
             return (false, None);
         }
-        if self.input_queue.rate_limit_recovery_pending
-            || self.pending_image_submission.is_some()
-            || self.safety_recourse.is_some()
-        {
+        if submission_blocked {
             let model_prompt = matches!(
                 source,
                 UserMessageSource::Prompt

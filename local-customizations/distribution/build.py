@@ -144,6 +144,30 @@ def source_times(source, restore=False):
     if not restore:atomic_write(cache,json.dumps(records))
 
 
+def cached_v8_env(source, cache_root):
+    """Reuse the sandboxed native pair only when both files match this checkout's pins."""
+    import tomllib
+    lock = tomllib.loads((source / 'codex-rs/Cargo.lock').read_text())
+    versions = {p['version'] for p in lock['package'] if p['name'] == 'v8'}
+    if len(versions) != 1:
+        return {}
+    version = versions.pop()
+    folder = cache_root / 'v8' / f'rusty-v8-{version}-{TARGET}'
+    pins = source / 'third_party/v8' / ('rusty_v8_' + version.replace('.', '_') + '.sha256')
+    if not pins.is_file() or not folder.is_dir():
+        return {}
+    hashes = {name: digest for digest, name in
+              (line.split() for line in pins.read_text().splitlines() if line.strip())}
+    pair = {
+        'RUSTY_V8_ARCHIVE': folder / f'librusty_v8_ptrcomp_sandbox_release_{TARGET}.a.gz',
+        'RUSTY_V8_SRC_BINDING_PATH': folder / f'src_binding_ptrcomp_sandbox_release_{TARGET}.rs',
+    }
+    for path in pair.values():
+        if path.is_symlink() or not path.is_file() or hashes.get(path.name) != sha256(path):
+            return {}
+    return {key: str(path) for key, path in pair.items()}
+
+
 def build(work, build_plan, output_dir):
     commit = source_revision(build_plan['source_commit'])
     pin = stable_release_pin()
@@ -178,9 +202,10 @@ def build(work, build_plan, output_dir):
     env['RUSTC'] = output(['rustup', 'which', '--toolchain', toolchain, 'rustc'])
     os.environ['CODEX_REPO_ROOT'] = str(source)
     sys.path.insert(0, str(source / 'scripts'))
-    from codex_package.targets import TARGET_SPECS
-    from codex_package.v8 import resolve_codex_v8_cargo_env
-    env.update(resolve_codex_v8_cargo_env(TARGET_SPECS[TARGET], environ=env, cache_root=cache_root / 'v8'))
+    from codex_package.v8 import cargo_v8_env
+    overrides = ('V8_FROM_SOURCE', 'RUSTY_V8_ARCHIVE', 'RUSTY_V8_SRC_BINDING_PATH', 'RUSTY_V8_SKIP_DOWNLOAD')
+    cached = {} if any(env.get(k) for k in overrides) else cached_v8_env(source, cache_root)
+    env.update(cached or cargo_v8_env(TARGET))
     command = ['cargo', 'build', '--locked', '--release', '--jobs', os.environ.get('CARGO_BUILD_JOBS', '2')]
     for project, binary in [('codex-cli', 'codex'), ('codex-exec-server-cli', 'codex-exec-server'), ('codex-code-mode-host', 'codex-code-mode-host'), ('codex-bwrap', 'bwrap')]:
         command += ['-p', project, '--bin', binary]

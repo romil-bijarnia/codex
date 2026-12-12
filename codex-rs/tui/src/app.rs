@@ -1331,6 +1331,12 @@ impl App {
             return Ok(AppRunControl::Continue);
         }
         self.cancel_primed_browsing_for_event(&event);
+        // Route against the last presented frame, before transcript input can redraw it.
+        if matches!(event, TuiEvent::Key(_) | TuiEvent::Mouse(_))
+            && self.try_model_welcome(tui, app_server, &event).await
+        {
+            return Ok(AppRunControl::Continue);
+        }
         let voice_toggle = |app: &Self, key: KeyEvent| {
             key.kind == KeyEventKind::Press
                 && app
@@ -1343,6 +1349,7 @@ impl App {
         };
         let voice_mute = |app: &Self, key: KeyEvent| {
             key.kind == KeyEventKind::Press
+                && !app.chat_widget.cloud_connection_pending()
                 && app
                     .active_keymap_contexts()
                     .contains_action(crate::keymap::KeymapActionId {
