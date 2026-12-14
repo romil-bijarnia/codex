@@ -79,3 +79,64 @@ class CompatibilityTests(unittest.TestCase):
             fixes.build_with_diagnostics(command, self.source, None, self.work)
         self.assertEqual(json.loads((self.work / 'compiler-errors.json').read_text()),
                          [events[1]['message']])
+
+    def test_migrate_isolated_upstream_call_in_a_custom_branch(self):
+        old = b"fn open() {\n    panel.show(item);\n}\n"
+        wrapped = b"fn open() {\n    if enabled {\n        panel.show(item);\n    }\n}\n"
+        for code, replacement in [('E0061', b'panel.show(item, style)'),
+                                  ('E0599', b'panel.display(item)'),
+                                  ('E0308', b'panel.show(&item)')]:
+            with self.subTest(code=code):
+                new = old.replace(b'panel.show(item)', replacement)
+                token = b'item' if code == 'E0308' else b'show'
+                start = wrapped.index(token)
+                span = dict(byte_start=start, byte_end=start + len(token))
+                edit = fixes._port_call(wrapped, old, new, code, span)
+                self.assertIsNotNone(edit)
+                a, b, value = edit
+                self.assertEqual(wrapped[:a] + value + wrapped[b:],
+                                 wrapped.replace(b'panel.show(item)', replacement))
+                self.assertIsNone(fixes._port_call(wrapped.replace(b'item', b'mine'), old, new, code, span))
+                self.assertIsNone(fixes._port_call(wrapped * 2, old, new, code, span))
+                self.assertIsNone(fixes._port_call(wrapped, old, new.replace(b'panel.', b'other.'), code, span))
+                self.assertIsNone(fixes._port_call(wrapped, old, new.replace(b';', b'; extra();'), code, span))
+
+    def test_real_compiler_and_git_history_recover_a_new_signature(self):
+        import shutil
+        rustc = shutil.which('rustc')
+        if not rustc:
+            self.skipTest('Native compiler unavailable')
+        f = self.source / self.path
+        before = 'fn paint(x: u32) -> u32 { x }\npub fn run(x: u32) -> u32 { paint(x) }\n'
+        after = ('fn paint(x: u32, y: u32) -> u32 { x + y }\n'
+                 'pub fn run(x: u32) -> u32 { paint(x, 1) }\n')
+        f.write_text(before)
+        base = self.commit()
+        f.write_text(after)
+        upstream = self.commit()
+        candidate = after.replace('paint(x, 1)', 'if x == 0 { 42 } else { paint(x) }')
+        f.write_text(candidate)
+        compiled = self.work / 'source' / self.path
+        compiled.write_text(candidate)
+
+        def compile_fixture():
+            return subprocess.run([rustc, '--crate-type=lib', '--emit=metadata', '--edition=2024',
+                                   '--error-format=json', 'tui/src/feature.rs', '-o', str(self.work / 'test.rmeta')],
+                                  cwd=compiled.parents[2], capture_output=True, text=True)
+
+        failed = compile_fixture()
+        self.assertNotEqual(failed.returncode, 0)
+        errors = [json.loads(line) for line in failed.stderr.splitlines() if line.startswith('{')]
+        self.assertIn('E0061', [(e.get('code') or {}).get('code') for e in errors], failed.stderr)
+        diagnostics = self.work / 'compiler-errors.json'
+        diagnostics.write_text(json.dumps(errors))
+        def proposals(retained):
+            return fixes.upstream_edits(self.source, self.work, retained, base, upstream)
+        self.assertEqual(proposals(set()), {})
+        edited = proposals({self.path})
+        self.assertEqual(edited, {self.path: candidate.replace('paint(x)', 'paint(x, 1)').encode()})
+        compiled.write_bytes(edited[self.path])
+        result = compile_fixture()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with self.assertRaisesRegex(RuntimeError, 'no longer matches'):
+            proposals({self.path})

@@ -4,30 +4,35 @@
 codex update
 ```
 
-The plain command uses the alpha channel and gives every committed fork change
-priority in overlapping hunks. Run `codex update --check` to see the release,
-retained behaviours and required checks. No model call is needed.
+The plain command checks the personal fork for a newer launcher, then selects
+the newest official alpha. A clean checkout that is behind the published personal
+branch can advance by a fast-forward. The launcher restarts the same command to
+use the updated code. Local edits and divergent history are left alone.
 
-The updater also handles compatibility repairs in its private checkout. The
-`compatibility_commits` list in `retained-changes.json` names reviewed Git commits.
-It can reuse a fix when the merged file matches the original input exactly and the
-personal branch still has the exact reviewed result. A newer personal edit wins.
-For a new Rust error it accepts only unambiguous `MachineApplicable` suggestions
-in retained Rust files, records each repair in Git and replans the build with the
-new source hash. It allows two compiler repair rounds per candidate. Warnings,
-ambiguous fixes and test failures cannot authorize an installation.
+The updater applies the committed custom changes, builds and tests the native
+package locally, publishes the verified source and selects the new CLI. It uses
+no model calls. A failed build keeps the working CLI selected. The next update
+derives a new pair of patches from the published fork and its exact upstream
+base, so it includes previous compatibility repairs.
 
-An incompatible API can still require a new port. On failure the existing CLI
-stays selected. The private candidate's `result.json` records automatic edits.
-Use `--conflicts stop` to disable automatic repairs and inspect conflicts yourself.
+Run `codex update --check` to see the release and installed version. Use
+`--channel stable` for stable releases or `--channel latest` for the newest
+release across both channels.
 
+## Local compatibility repairs
 
-This one command gets the newest official alpha release, reapplies the retained
-custom changes with custom priority, builds and checks the complete package,
-publishes the verified source and selects the new CLI. These steps make no model
-requests. Native source patches require compilation; they cannot be applied to a
-downloaded executable. Use `--channel stable` for stable releases or
-`--channel latest` for the newest release across both channels.
+The updater checks the reviewed commits in `retained-changes.json` for exact
+file matches. It also recognises prior updater repairs in recent personal history.
+A previous Rust repair must still match the personal source in reverse and the
+candidate in the forward direction. A later personal edit wins.
+
+On a compile error, the updater first looks for an unambiguous compiler fix.
+For a simple call without one, it can carry over the same call change made in
+the official release. The compiler must identify the site, and the prior call
+and its arguments must match. It rejects ambiguous matches and edits to tests.
+Each repair produces a new source revision and build plan. After two compiler
+repair rounds, an unresolved error stops the update. The private candidate's
+`result.json` records the repairs. Use `--conflicts stop` to disable them.
 
 The current personal fork is the authoritative source for the retained changes.
 [distribution/retained-changes.json](distribution/retained-changes.json) names the
@@ -38,9 +43,9 @@ related execution, network and MCP changes are kept with them.
 For each update, the updater saves `native.patch` and `helpers.patch` with their
 hashes and exact source/base revisions in the candidate's `patches/series.json`.
 It replays these patches against the recorded upstream base and verifies that
-the reconstructed tree matches the retained source. It then integrates that tree
-with the new release using Git's three-way merge. The explicit recorded base
-preserves upstream renames and releases published from different branches.
+the reconstructed tree matches the retained source. It checks whether both patches
+apply directly to the new release. If either fails the check, it uses Git's
+three-way merge against the recorded base to handle moved or overlapping code.
 
 By default, retained custom changes win overlapping text hunks while unrelated
 new upstream changes remain. Structural conflicts, such as a custom deletion

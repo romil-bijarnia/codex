@@ -16,7 +16,7 @@ import tomllib
 
 from common import CONFIG, REPO, api, atomic_write, output, run, sha256, source_root
 from retained_patches import CONFIG_PATH, record_patchset, retained_config, verify_patchset
-from compatibility import changed_files, compiler_edits, known_edits
+from compatibility import changed_files, compiler_edits, known_edits, replay_repairs, upstream_edits
 
 
 RELEASE = re.compile(r'rust-v(\d+)\.(\d+)\.(\d+)(?:-alpha\.(\d+(?:\.\d+)*))?')
@@ -82,6 +82,7 @@ def installed_source_matches(root, installed, custom):
     # A concurrent launcher fix must not invalidate a verified native build.
     live = {'local-customizations/distribution/' + path for path in (
         'bin/codex', 'bin/codex+1', 'backend.py', 'upstream_update.py', 'compatibility.py')}
+    live.add('local-customizations/UPDATE.md')
     tests = ('local-customizations/distribution/tests/', 'local-customizations/tests/')
     if (all(path in live or path.startswith(tests) for path in result.stdout.splitlines())
             and output(['git', '-C', root, 'rev-parse', 'HEAD']) == custom
@@ -118,7 +119,7 @@ def custom_revision(root):
     if output(['git', '-C', root, 'status', '--porcelain']):
         raise RuntimeError(f'Commit your source changes in {root} first; the updater does not overwrite or omit them.')
     branch = CONFIG['source_branch']
-    # Fetch refs only. Never reset, stash or merge somebody's working checkout.
+    # Resolve the two tips before deciding whether a fast-forward is possible.
     run(['git', '-C', root, 'fetch', '--quiet', 'origin',
          f'refs/heads/{branch}:refs/remotes/origin/{branch}'])
     local = output(['git', '-C', root, 'rev-parse', 'HEAD'])
@@ -131,6 +132,28 @@ def custom_revision(root):
     if ancestor(local, remote):
         return remote
     raise RuntimeError('Local and published custom source have diverged. Neither was overwritten; reconcile that source conflict first.')
+
+
+def refresh_launcher(root, custom):
+    """Load an already-published personal launcher before applying any upstream diff."""
+    local = output(['git', '-C', root, 'rev-parse', 'HEAD'])
+    if local == custom:
+        return
+    branch = CONFIG['source_branch']
+    url = output(['git', '-C', root, 'remote', 'get-url', 'origin']).removesuffix('.git')
+    if (url not in {f'https://github.com/{REPO}', f'git@github.com:{REPO}'}
+            or output(['git', '-C', root, 'rev-parse', f'origin/{branch}']) != custom
+            or output(['git', '-C', root, 'branch', '--show-current']) != branch
+            or output(['git', '-C', root, 'status', '--porcelain'])):
+        raise RuntimeError('Cannot refresh the personal launcher from this checkout.')
+    launcher = 'local-customizations/distribution/bin/codex'
+    if not output(['git', '-C', root, 'ls-tree', custom, '--', launcher]).startswith('100755 blob '):
+        raise RuntimeError('The published fork does not contain the custom launcher.')
+    run(['git', '-C', root, 'merge', '--ff-only', '--quiet', custom])
+    print(f'Refreshed the personal launcher at {custom[:12]}. Continuing the same update.', flush=True)
+    # exec closes the non-inheritable update lock. Read the new code, including
+    # its release pin and patch rules, from the checked-out personal branch.
+    os.execv(sys.executable, [sys.executable, '-B', str(root / launcher), 'update', *sys.argv[1:]])
 
 
 class WorkspaceLockConflict(RuntimeError):
@@ -292,11 +315,21 @@ def resume_candidate(source, folder, custom, release, report):
     verify_patchset(folder, report)
     merge_head = subprocess.run(['git', '-C', str(source), 'rev-parse', '--verify', 'MERGE_HEAD'],
                                 capture_output=True, text=True, check=False)
+    if report.get('integration_method') == 'direct':
+        # Direct application never creates MERGE_HEAD. Only Cargo.lock may
+        # differ from the exact applied index while resuming a dependency fix.
+        tree = report.get('direct_tree', '')
+        valid_merge = (merge_head.returncode != 0 and report.get('conflict_kind') == 'workspace-dependencies'
+                       and re.fullmatch('[0-9a-f]{40}', tree)
+                       and subprocess.run(['git', '-C', source, 'diff', '--cached', '--quiet', tree,
+                                           '--', '.', ':(exclude)' + WORKSPACE_LOCK]).returncode == 0)
+    else:
+        valid_merge = not merge_head.returncode and merge_head.stdout.strip() == report.get('staging_merge_head')
     if (report.get('checkout') != str(source)
             or report.get('resource_sha256') != resource_digest(release)
             or report.get('custom_base') != manifest_at(source, custom)['upstream_commit']
             or output(['git', '-C', source, 'rev-parse', 'HEAD']) != report.get('staging_head')
-            or merge_head.returncode or merge_head.stdout.strip() != report.get('staging_merge_head')):
+            or not valid_merge):
         raise RuntimeError('The prepared merge or its pinned release no longer matches its receipt. Nothing was installed.')
     if merge_status(source):
         raise RuntimeError(f'Resolve and stage all conflicts in {source} before continuing.')
@@ -388,10 +421,15 @@ def prepare_candidate(root, custom, release, folder, *, continuation=False, conf
         raise RuntimeError('There is no recorded update checkout to continue.')
 
     folder.mkdir(parents=True, exist_ok=True)
-    run(['git', 'clone', '--quiet', '--shared', '--no-checkout', root, source])
-    run(['git', '-C', source, 'remote', 'set-url', 'origin', f'https://github.com/{REPO}.git'])
-    base = manifest_at(source, custom)['upstream_commit']
-    upstream = fetch_target(source, release)
+    # A dropped connection must not strand an unrecorded checkout where the
+    # next plain update expects to find a resumable candidate.
+    with tempfile.TemporaryDirectory(prefix='fetch-', dir=folder) as temporary:
+        clone = Path(temporary) / 'source'
+        run(['git', 'clone', '--quiet', '--shared', '--no-checkout', root, clone])
+        run(['git', '-C', clone, 'remote', 'set-url', 'origin', f'https://github.com/{REPO}.git'])
+        base = manifest_at(clone, custom)['upstream_commit']
+        upstream = fetch_target(clone, release)
+        clone.rename(source)
     custom_tree = normalized_custom_tree(source, base, custom, folder)
     if custom_tree == git_tree(source, base):
         raise RuntimeError('The custom delta is empty; refusing to substitute bare upstream for the harness.')
@@ -413,6 +451,21 @@ def prepare_candidate(root, custom, release, folder, *, continuation=False, conf
               'staging_head': staging_head, 'staging_merge_head': staging_merge_head,
               'customization_policy': 'personal-fork-only', 'conflict_policy': conflict_policy,
               **patchset}
+    # Apply the verified native and helper diffs directly to the release when
+    # possible. A failed dry run leaves the index pristine for the three-way merge.
+    series = verify_patchset(folder, report)
+    patches = [str((folder / 'patches' / p['path']).resolve())
+               for p in series['patches'] if p['size_bytes']]
+    apply = ['git', '-C', str(source), 'apply', '--index', '--binary', '--whitespace=nowarn']
+    direct = subprocess.run([*apply, '--check', *patches], capture_output=True)
+    if not direct.returncode:
+        run([*apply, *patches])
+        report['integration_method'] = 'direct'
+        report['direct_tree'] = output(['git', '-C', source, 'write-tree'])
+        atomic_write(folder / 'integration.log', 'Applied verified patches to the new release.\n')
+        return finish_candidate(source, folder, custom, release, report)
+    report['integration_method'] = 'three-way'
+    print('Some diffs need their original context. Merging against the recorded base.', flush=True)
     strategy = ['-Xtheirs'] if conflict_policy == 'custom' else []
     merged = subprocess.run(['git', '-C', str(source), '-c', 'rerere.enabled=false',
                              '-c', 'core.hooksPath=/dev/null', '-c', 'merge.conflictStyle=diff3',
@@ -544,6 +597,7 @@ def build_candidate(source, commit, folder, report, env):
     automatic = report.get('conflict_policy') == 'custom'
     if automatic:
         edits = known_edits(source, commit, report['custom_source'], retained)
+        edits.update(replay_repairs(source, commit, report['custom_source'], retained - edits.keys()))
         if edits:
             commit = apply_repairs(source, folder, report, edits, 'recorded')
     retained &= changed_files(source, report['upstream_commit'], commit)
@@ -566,6 +620,8 @@ def build_candidate(source, commit, folder, report, env):
             if not automatic or retries >= 2:
                 raise
             edits = compiler_edits(source, work, retained)
+            if not edits:
+                edits = upstream_edits(source, work, retained, report['custom_base'], report['upstream_commit'])
             if not edits:
                 raise
             commit = apply_repairs(source, folder, report, edits, 'compiler')
@@ -626,8 +682,13 @@ def update(args):
         root = source_root()
         continuation = getattr(args, 'continue_update', None)
         conflict_policy = getattr(args, 'conflicts', 'custom')
-        if continuation is not None:
+        if not args.check:
+            progress['stage'] = 'launcher refresh'
             custom = custom_revision(root)
+            if continuation is None and not args.prepare_only:
+                refresh_launcher(root, custom)
+        progress['stage'] = 'release lookup'
+        if continuation is not None:
             release = pending_release(state, custom, continuation, args.channel)
         else:
             release = latest_release(args.channel)
@@ -645,8 +706,6 @@ def update(args):
                               'automatic_repairs': conflict_policy == 'custom',
                               'integration_evaluated': False, 'real_model_requests': 0}, indent=2))
             return
-        if continuation is None:
-            custom = custom_revision(root)
         if continuation is None and (installed.get('upstream_release') == release['tag_name']
                 and installed_source_matches(root, installed, custom)):
             checksums = installed.get('binary_sha256', {})

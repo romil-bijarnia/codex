@@ -179,6 +179,69 @@ class UpstreamUpdateTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'channel alpha'):
                 updater.latest_release('alpha')
 
+    def test_personal_launcher_refresh_resumes_the_original_command(self):
+        root, custom, _ = self.fixture()
+        self.git(root, 'remote', 'add', 'origin', 'https://github.com/' + common.REPO + '.git')
+        self.git(root, 'checkout', '-qb', 'published')
+        launcher = root / 'local-customizations/distribution/bin/codex'
+        launcher.parent.mkdir()
+        launcher.write_text('#!/usr/bin/env python3\n')
+        launcher.chmod(0o755)
+        newer = self.commit(root, 'Update launcher')
+        self.git(root, 'update-ref', 'refs/remotes/origin/main', newer)
+        self.git(root, 'checkout', '-q', 'main')
+        with patch.object(updater.os, 'execv') as restart, \
+             patch.object(sys, 'argv', ['upstream_update.py', '--channel', 'alpha']):
+            # An edit made while the fetch was running must survive.
+            local = root / 'extra.txt'
+            local.write_text('unsaved')
+            with self.assertRaisesRegex(RuntimeError, 'Cannot refresh'):
+                updater.refresh_launcher(root, newer)
+            self.assertEqual(local.read_text(), 'unsaved')
+            self.assertEqual(self.git(root, 'rev-parse', 'HEAD'), custom)
+            local.unlink()
+            updater.refresh_launcher(root, newer)
+            self.assertEqual(self.git(root, 'rev-parse', 'HEAD'), newer)
+            updater.refresh_launcher(root, newer)
+            restart.assert_called_once_with(sys.executable,
+                [sys.executable, '-B', str(launcher), 'update', '--channel', 'alpha'])
+
+    def test_replay_repairs_accepts_new_surroundings_but_never_overwrites_later_custom_edits(self):
+        root, _, _ = self.fixture()
+        path = 'codex-rs/tui/src/feature.rs'
+        file = root / path
+        file.parent.mkdir(parents=True)
+        original = ''.join(f'// context {i}\n' for i in range(20)) + 'open(old);\n'
+        file.write_text(original)
+        broken = self.commit(root, 'Candidate before the fix')
+        file.write_text(original.replace('open(old)', 'open(new)'))
+        self.commit(root, 'Apply staged compatibility fixes for rust-v2.0.1-alpha.2')
+        file.write_text('// newer personal change\n' + file.read_text())
+        custom = self.commit(root, 'Extend customization')
+        self.git(root, 'checkout', '-q', '--detach', broken)
+        file.write_text('// new upstream change\n' + original)
+        candidate = self.commit(root, 'Upstream changed other lines')
+        self.assertEqual(updater.replay_repairs(root, candidate, custom, {path}),
+                         {path: file.read_bytes().replace(b'open(old)', b'open(new)')})
+        self.assertEqual(updater.replay_repairs(root, candidate, custom, set()), {})
+        self.assertEqual(updater.replay_repairs(root, custom, custom, {path}), {})
+        self.git(root, 'checkout', '-q', 'main')
+        file.write_text(original.replace('open(old)', 'open(my_new_choice)'))
+        changed = self.commit(root, 'Replace the compatibility fix deliberately')
+        self.assertEqual(updater.replay_repairs(root, candidate, changed, {path}), {})
+        self.assertEqual(self.git(root, 'status', '--porcelain'), '')
+
+    def test_interrupted_tag_fetch_does_not_block_the_next_plain_update(self):
+        root, custom, _ = self.fixture()
+        folder = self.home / 'update'
+        with patch.object(updater, 'fetch_target', side_effect=subprocess.CalledProcessError(1, ['git', 'fetch'])):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.prepare(root, custom, folder, conflict_policy='custom')
+        self.assertFalse((folder / 'source').exists())
+        source, commit = self.prepare(root, custom, folder, conflict_policy='custom')
+        self.assertEqual(self.git(source, 'rev-parse', 'HEAD'), commit)
+        self.assertEqual(self.git(root, 'rev-parse', 'HEAD'), custom)
+
     def test_same_file_keeps_custom_section_and_new_upstream_section(self):
         root, custom, upstream = self.fixture()
         source, commit = self.prepare(root, custom, self.home / 'update')
@@ -191,6 +254,7 @@ class UpstreamUpdateTests(unittest.TestCase):
         self.assertEqual(self.git(source, 'rev-list', '--parents', '-n', '1', commit).split(),
                          [commit, custom, upstream])
         manifest = json.loads((source / 'local-customizations/distribution/manifest.json').read_text())
+        self.assertEqual(json.loads((self.home / 'update/result.json').read_text())['integration_method'], 'direct')
         self.assertEqual(manifest['upstream_commit'], upstream)
         self.assertEqual(manifest['upstream_channel'], 'alpha')
         self.assertEqual(manifest['resource_sha256'], 'a' * 64)
@@ -236,6 +300,7 @@ class UpstreamUpdateTests(unittest.TestCase):
         self.assertIn('custom permission behaviour', text)
         self.assertIn('new upstream feature', text)
         self.assertNotIn('conflicting upstream permission behaviour', text)
+        self.assertEqual(json.loads((folder / 'result.json').read_text())['integration_method'], 'three-way')
         self.assertEqual(self.git(source, 'status', '--porcelain'), '')
         self.assertEqual(self.git(source, 'rev-list', '--parents', '-n', '1', candidate).split(),
                          [candidate, custom, upstream])
