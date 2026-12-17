@@ -67,31 +67,72 @@ behavior and recovery are documented in [the Linux notes](linux/README.md).
 
 ## User-defined permission profiles on Linux
 
-Run `codex permissions list` to see the file used by this launcher, the
-default for new chats and the user-defined profiles. Create a named profile
-with filesystem and network rules, then open the picker with `/permissions`
-in a new CLI session. For example, these commands create two profiles
-without changing your default.
+Run `codex permissions add` in your shell. Choose a name, a base, network
+access and any path rules. Check the preview before saving. Start a new
+Codex session and open `/permissions` to see your level beside EL2 Control.
+Use `/permissions docs` to select a level called `docs` for just this chat.
+
+`codex permissions list` prints the active configuration path and default.
+`codex permissions show docs` prints the saved rules. The profiles are
+native Codex settings and survive package upgrades. To switch the default
+for new chats, run `codex permissions default docs`. On a host already set up
+for EL2, use `codex permissions default el2` to restore that selection. The
+command respects the existing EL2 marker and does not activate the helper.
+
+### Create levels with flags
 
 ```sh
 codex permissions create inspect --description "Read files offline"
-codex permissions create docs --base workspace --deny "$HOME/.ssh"
+codex permissions create docs --base inspect --write "$PWD/docs"
+codex permissions create dev --base workspace --deny "$HOME/.ssh"
 ```
 
-The default base is read-only. The workspace base inherits Codex's workspace
-and temporary-directory rules. Pass `--read PATH`, `--write PATH` or
-`--deny PATH` more than once for additional rules. Network access for commands
-defaults to off. Use `--network on` to allow it. These options govern Codex
-commands and patches. External tools have their own access.
+The base defaults to read-only. The workspace base inherits Codex's workspace
+and temporary-directory rules. Use `--read`, `--write` and `--deny` repeatedly
+to add literal paths. The launcher resolves relative paths when creating the
+level. Command network access defaults to off with `create` and `add`.
+Use `--network on` to enable it. External tools have their own access.
 
-Inspect the rules with `codex permissions show docs`.
-Choose `/permissions docs` for one conversation or run
-`codex permissions default docs` to set the default for new chats.
-Remember the previous default from `codex permissions list` to restore it.
-Profiles are ordinary `[permissions.NAME]` tables in the printed config file.
-Edit the tables there for advanced rules, or remove an unused table after
-selecting another default. Reopen the CLI to refresh the catalog.
-Updating the package leaves this file in place.
+### Install a set of rules
+
+Save the following as `team.toml`. Both levels appear in the picker.
+The second inherits the first level's network rule.
+
+```toml
+[permissions.audit]
+extends = ":read-only"
+description = "Review files offline"
+
+[permissions.audit.network]
+enabled = false
+
+[permissions.edit]
+extends = "audit"
+description = "Edit workspace files offline"
+
+[permissions.edit.filesystem]
+":workspace_roots" = "write"
+```
+
+```sh
+codex permissions install team.toml --check
+codex permissions install team.toml
+codex permissions export edit > shared.toml
+```
+
+A program can supply the same TOML through standard input with
+`codex permissions install -`. This imports its output once. No executable
+is registered or run by the picker. A file may contain only named permission
+tables with an optional description, a base and filesystem or network rules.
+Use absolute paths or native roots such as `:workspace_roots` for portable
+rules. Inspect paths before sharing. Export includes the parent levels.
+
+Installation checks the entire set before writing. Existing names require
+`--replace`. Add `--default edit` to choose a default explicitly. With no
+existing permission default, set one on the first install. Remove the example
+levels with `codex permissions remove edit audit` after choosing another
+default. The launcher leaves manually reformatted tables for you to edit in
+the printed config file. EL2 remains a built-in host capability.
 
 ## Restore the launcher
 

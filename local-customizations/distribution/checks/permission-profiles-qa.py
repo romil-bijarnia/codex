@@ -119,9 +119,24 @@ screen_reader_detection_done = true
 [projects.{json.dumps(str(workspace))}]
 trust_level = "trusted"
 ''')
-    permission_profiles.main(config, ["create", "audit-view", "--description", "View files"])
-    permission_profiles.main(config, ["create", "local-edits", "--base", "workspace",
-                                     "--write", str(server.extra), "--network", "on"])
+    rules = args.output / "levels.toml"
+    rules.write_text(f"""
+[permissions.local-edits]
+extends = "audit-view"
+description = "Edit the project and approved folder"
+[permissions.local-edits.filesystem]
+":workspace_roots" = "write"
+{json.dumps(str(server.extra))} = "write"
+[permissions.local-edits.network]
+enabled = true
+
+[permissions.audit-view]
+extends = ":read-only"
+description = "View files"
+[permissions.audit-view.network]
+enabled = false
+""")
+    permission_profiles.main(config, ["install", str(rules)])
     term = terminal.Terminal(args.binary.resolve(), profile, workspace, extra_env={"CODEX_PLUS_ONE":"1"})
     try:
         term.wait("OpenAI Codex")
