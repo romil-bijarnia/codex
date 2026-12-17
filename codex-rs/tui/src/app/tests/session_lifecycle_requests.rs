@@ -3983,6 +3983,7 @@ async fn daybreak_command_switches_and_restores_the_model_and_reasoning() -> Res
     original.model = original_model.clone();
     original.available_access_programs = Some(ModelAccessPrograms {
         cyber: vec![CyberAccessProgram::Standard],
+        daybreak_availability: Default::default(),
     });
     let mut sol = original.clone();
     sol.model = "gpt-6-sol".into();
@@ -3996,6 +3997,7 @@ async fn daybreak_command_switches_and_restores_the_model_and_reasoning() -> Res
             CyberAccessProgram::Standard,
             CyberAccessProgram::DaybreakBlue,
         ],
+        daybreak_availability: Default::default(),
     });
     app.chat_widget
         .on_models_loaded(request_id, Ok(vec![original, sol]));
@@ -4029,12 +4031,12 @@ async fn daybreak_command_switches_and_restores_the_model_and_reasoning() -> Res
     assert!(app.chat_widget.daybreak_enabled);
     while events.try_recv().is_ok() {}
     app.chat_widget.set_model(&original_model);
-    assert!(!app.chat_widget.daybreak_enabled);
     let disable = std::iter::from_fn(|| events.try_recv().ok())
-        .find(|event| matches!(event, AppEvent::DisableDaybreakForModelChange { .. }))
+        .find(|event| matches!(event, AppEvent::DisableUnavailableDaybreak { .. }))
         .expect("disable Daybreak after an incompatible model selection");
     let mut tui = crate::tui::test_support::make_test_tui()?;
     app.handle_event(&mut tui, &mut server, disable).await?;
+    assert!(!app.chat_widget.daybreak_enabled);
     assert_eq!(app.chat_widget.current_model(), original_model);
     assert!(!daybreak_return_path_for_test(&app, thread_id).exists());
     assert_eq!(

@@ -29,7 +29,7 @@ Included:
 - The launcher and immediate idle-chat unloading.
 - Native Linux EL2 selection without automatic review, saved startup choice, input scrolling and Daybreak behavior.
 - Cyber model selection preserves the current permission profile and reviewer.
-- Structured blue question tools are disabled; necessary questions use ordinary chat text.
+- Use the upstream `[tools.experimental_request_user_input]` setting with `enabled = false` for ordinary chat questions.
 - The native Linux allocator repair and current doctor source fixes.
 - The global AGENTS.md migration and repository-preservation rule.
 - The terminal `codex visualize` command and its tests.

@@ -1,7 +1,7 @@
 //! Select Daybreak Blue at Extra high for this thread without changing launch defaults.
 
-use super::*;
 use super::model_defaults::ModelSelectionScope;
+use super::*;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::turn_input::CyberAccessProgram;
 
@@ -17,14 +17,19 @@ impl App {
         thread_id: ThreadId,
         model: &str,
     ) -> Result<Option<CyberAccessProgram>, String> {
-        let enabled = self.chat_widget.daybreak_enabled
-            && !self.chat_widget.side_conversation_active()
-            && !self.threads.side_threads.contains_key(&thread_id);
+        let side_chat = self.chat_widget.side_conversation_active()
+            || self.threads.side_threads.contains_key(&thread_id);
+        // Omission allows the server to pick Daybreak, even when the side chat shows Off.
+        if side_chat && self.chat_widget.catalog_requires_daybreak(model) {
+            return Err(format!(
+                "{model} requires Daybreak. Side chats need a model with Standard access."
+            ));
+        }
         crate::daybreak::program_for_turn(
             self.chat_widget.model_catalog().models(),
             model,
             self.chat_widget.daybreak_account_eligible(),
-            enabled,
+            !side_chat && self.chat_widget.daybreak_enabled_for_model(model),
         )
     }
 
@@ -227,17 +232,21 @@ impl App {
         true
     }
 
+    /// An incompatible model was explicitly chosen. Keep that model, even when
+    /// a previous /daybreak toggle recorded a different return selection.
     pub(super) async fn disable_daybreak_for_model_change(
         &mut self,
         app_server: &mut AppServerSession,
         thread_id: ThreadId,
-    ) {
-        if self
+    ) -> bool {
+        if !self
             .save_daybreak_preference(app_server, thread_id, false)
             .await
         {
-            self.clear_daybreak_return(thread_id);
+            return false;
         }
+        self.clear_daybreak_return(thread_id);
+        true
     }
 
     async fn save_daybreak_preference(

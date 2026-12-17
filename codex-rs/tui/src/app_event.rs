@@ -1726,11 +1726,6 @@ pub(crate) enum AppEvent {
     /// Adopt the widget's active catalog without requesting another model list.
     SyncModelCatalog,
 
-    /// Disable Daybreak after an incompatible explicit model choice, without restoring a model.
-    DisableDaybreakForModelChange {
-        thread_id: ThreadId,
-    },
-
     /// Fetch the current catalog even when cached models produce no picker.
     FetchModels {
         request_id: uuid::Uuid,
