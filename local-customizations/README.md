@@ -53,7 +53,7 @@ second package source. The recognised old command is retired only after the
 unified package is verified and selected. Settings and active sessions survive.
 
 On Linux the personal launcher marks the native process as the owner harness. Its
-permission picker exposes only **EL2 Control**, which applies Full Access with
+permission picker lists **EL2 Control** and any user-defined profiles returned by the server. EL2 Control applies Full Access with
 `approval_policy = "never"` and `approvals_reviewer = "user"` before enabling
 the additional kernel and CPU interfaces. The harness does not install the
 local Guardian approval reviewer. Its MCP elicitation handler accepts empty
@@ -64,6 +64,34 @@ history from concurrent writes; they are not permission or review controls.
 
 The original macOS launcher recipe below remains available. Current Linux
 behavior and recovery are documented in [the Linux notes](linux/README.md).
+
+## User-defined permission profiles on Linux
+
+Run `codex permissions list` to see the file used by this launcher, the
+default for new chats and the user-defined profiles. Create a named profile
+with filesystem and network rules, then open the picker with `/permissions`
+in a new CLI session. For example, these commands create two profiles
+without changing your default.
+
+```sh
+codex permissions create inspect --description "Read files offline"
+codex permissions create docs --base workspace --deny "$HOME/.ssh"
+```
+
+The default base is read-only. The workspace base inherits Codex's workspace
+and temporary-directory rules. Pass `--read PATH`, `--write PATH` or
+`--deny PATH` more than once for additional rules. Network access for commands
+defaults to off. Use `--network on` to allow it. These options govern Codex
+commands and patches. External tools have their own access.
+
+Inspect the rules with `codex permissions show docs`.
+Choose `/permissions docs` for one conversation or run
+`codex permissions default docs` to set the default for new chats.
+Remember the previous default from `codex permissions list` to restore it.
+Profiles are ordinary `[permissions.NAME]` tables in the printed config file.
+Edit the tables there for advanced rules, or remove an unused table after
+selecting another default. Reopen the CLI to refresh the catalog.
+Updating the package leaves this file in place.
 
 ## Restore the launcher
 

@@ -240,7 +240,7 @@ def build(work, build_plan, output_dir):
     voice_output = work / 'checks/voice-runtime.json';voice_output.parent.mkdir(parents=True, exist_ok=True)
     voice_output.write_text(json.dumps(voice_report, indent=2) + '\n')
     suites = [VOICE_CHECK]
-    for name, script, extra in [('defaults','defaults-qa.py',[]),('owner-defaults','defaults-qa.py',['--owner-harness']),('daybreak-defaults','daybreak-defaults-qa.py',[]),('picker-display','picker-order-qa.py',['--display-only']),('integrations-portable','terminal-integrations-qa.py',['--without-bundled-renderer']),('regressions','cli-regression-qa.py',['--source',str(source)]),('mcp-approvals','mcp-review-qa.py',[]),('owner-mcp','mcp-review-qa.py',['--cases','full-access','malformed-strict','human-input']),('steering','steering-qa.py',[]),('fork-window','fork-window-qa.py',[])]:
+    for name, script, extra in [('defaults','defaults-qa.py',[]),('owner-defaults','defaults-qa.py',['--owner-harness']),('daybreak-defaults','daybreak-defaults-qa.py',[]),('picker-display','picker-order-qa.py',['--display-only']),('integrations-portable','terminal-integrations-qa.py',['--without-bundled-renderer']),('regressions','cli-regression-qa.py',['--source',str(source)]),('mcp-approvals','mcp-review-qa.py',[]),('owner-mcp','mcp-review-qa.py',['--cases','full-access','malformed-strict','human-input']),('steering','steering-qa.py',[]),('fork-window','fork-window-qa.py',[]),('permission-profiles','permission-profiles-qa.py',[])]:
         suite_env = dict(test_env)
         if name.startswith('owner-'):
             suite_env['CODEX_PLUS_ONE'] = '1'

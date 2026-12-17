@@ -19,7 +19,7 @@ BEHAVIOURS = frozenset({
 })
 REQUIRED_CHECKS = frozenset({
     'voice-runtime', 'owner-defaults', 'owner-mcp', 'mcp-approvals',
-    'steering', 'daybreak-defaults', 'fork-window',
+    'steering', 'daybreak-defaults', 'fork-window', 'permission-profiles',
 })
 PATCHES = (
     ('native', ('codex-rs', ':(exclude)codex-rs/Cargo.lock')),

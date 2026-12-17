@@ -331,6 +331,10 @@ def main(arguments=None):
         print(f'The separate fork package is missing: {executable}', file=sys.stderr)
         return 1
     source_home, config_path = prepare_config_home()
+    if PRIMARY_LAUNCHER is not None and arguments[:1] == ['permissions']:
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        from permission_profiles import main as manage_permissions
+        return manage_permissions(config_path, arguments[1:])
     bubblewrap = shutil.which('bwrap')
     if not bubblewrap:
         print(f'{command_label()} requires bubblewrap to isolate its config.', file=sys.stderr)

@@ -38,7 +38,8 @@
     "mcp-approvals",
     "steering",
     "daybreak-defaults",
-    "fork-window"
+    "fork-window",
+    "permission-profiles"
   ],
   "compatibility_commits": [
     "0bfc3708cd4c7890aba87c98532d53693f0eb659",
