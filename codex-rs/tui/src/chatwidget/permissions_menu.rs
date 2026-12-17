@@ -68,7 +68,11 @@ impl ChatWidget {
         if matches!(
             profile_id,
             "el2" | "el2-control" | crate::el2_control::PROFILE_ALIAS
-        ) {
+        ) && !discovery
+            .profiles
+            .iter()
+            .any(|profile| profile.id == profile_id)
+        {
             if requested_approval_policy.is_some() || requested_reviewer.is_some() {
                 self.add_error_message(
                     "EL2 Control preserves the current approval settings. Change those separately."
@@ -180,31 +184,6 @@ impl ChatWidget {
     }
 
     pub(super) fn open_permission_profiles_popup(&mut self, discovery: PermissionDiscovery) {
-        if owner_permission_choices_enabled() {
-            let mut items = Vec::new();
-            let el2_disabled_reason = discovery.disabled_reason(
-                BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS,
-                Some(self.config.permissions.approval_policy.value().into()),
-                Some(self.config.approvals_reviewer.into()),
-            );
-            if let Some(item) = self.el2_control_selection_item(el2_disabled_reason) {
-                items.push(item);
-            }
-            if discovery.profiles.is_empty() {
-                items.clear();
-            }
-            self.bottom_pane.show_selection_view(SelectionViewParams {
-                view_id: Some(super::permission_discovery::VIEW_ID),
-                items,
-                title: Some("Update Model Permissions".to_string()),
-                subtitle: discovery
-                    .profiles
-                    .is_empty()
-                    .then(|| "No permission profiles returned by the server.".to_string()),
-                ..SelectionViewParams::picker()
-            });
-            return;
-        }
         let active_profile_id = self
             .config
             .permissions
@@ -264,6 +243,11 @@ impl ChatWidget {
             AskForApproval::from(read_only.approval),
             ApprovalsReviewer::User,
         ));
+        // The owner launcher hides only the stock presets. User profiles use
+        // the server's normal catalog, availability checks and selection path.
+        if owner_permission_choices_enabled() {
+            items.clear();
+        }
         if self.el2_control_is_active() {
             for item in &mut items {
                 item.is_current = false;
@@ -304,6 +288,7 @@ impl ChatWidget {
             items.clear();
         }
         if let Some(id) = active_profile_id.as_deref()
+            && (!owner_permission_choices_enabled() || !id.starts_with(':'))
             && !discovery.profiles.iter().any(|profile| profile.id == id)
             && !items.iter().any(|item| item.is_current)
         {

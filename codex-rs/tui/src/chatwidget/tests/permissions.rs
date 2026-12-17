@@ -638,7 +638,7 @@ async fn owner_only_permission_popup_modes() {
     }];
     chat.open_permission_profiles_popup(Discovery::local(&chat.config));
     let named = render_bottom_popup(&chat, /*width*/ 120);
-    for name in ["EL2 Control"] {
+    for name in ["EL2 Control", "legacy-custom"] {
         assert!(
             named.contains(name),
             "missing {name} in named picker: {named}"
@@ -649,7 +649,6 @@ async fn owner_only_permission_popup_modes() {
         "Ask for approval",
         "Approve for me",
         "Read Only",
-        "legacy-custom",
     ] {
         assert!(
             !named.contains(name),

@@ -656,6 +656,19 @@ fn prepare_verified_patch(
         crate::sandboxing::SandboxPermissions::UseDefault,
         additional_permissions,
     );
+    // The derived parent write list describes required access, not a grant.
+    if matches!(
+        turn_environment.permission_profile(),
+        codex_protocol::models::PermissionProfile::Managed { .. }
+    ) && effective_additional_permissions
+        .additional_permissions
+        .is_some()
+        && !effective_additional_permissions.permissions_preapproved
+    {
+        return Err(FunctionCallError::RespondToModel(
+            "Patch requires write access outside the selected permission profile.".into(),
+        ));
+    }
     let changes = convert_apply_patch_to_protocol(&action);
     Ok(ApplyPatchRequest {
         turn_environment,

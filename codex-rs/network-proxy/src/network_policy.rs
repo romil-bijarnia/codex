@@ -327,7 +327,6 @@ where
     }
 }
 
-#[cfg(test)]
 pub(crate) async fn evaluate_host_policy(
     state: &NetworkProxyState,
     decider: Option<&Arc<dyn NetworkPolicyDecider>>,

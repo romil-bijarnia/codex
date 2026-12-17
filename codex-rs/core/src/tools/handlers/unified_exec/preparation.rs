@@ -232,6 +232,19 @@ impl<'a> ParsedExecCommand<'a> {
         )
         .map_err(FunctionCallError::RespondToModel)?;
 
+        if matches!(
+            turn_environment.permission_profile(),
+            codex_protocol::models::PermissionProfile::Managed { .. }
+        ) && (permissions
+            .sandbox_permissions
+            .requires_escalated_permissions()
+            || (permissions.additional_permissions.is_some()
+                && !permissions.permissions_preapproved))
+        {
+            return Err(FunctionCallError::RespondToModel(
+                "Command requests access outside the selected permission profile.".into(),
+            ));
+        }
         Ok(PreparedExecCommand {
             turn_environment: turn_environment.clone(),
             resolved: resolved_command,

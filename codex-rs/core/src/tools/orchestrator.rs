@@ -1,42 +1,19 @@
-//! Coordinates tool approval, sandbox selection, and retries after sandbox denial.
-//! Guardian approval applies to the reviewed authority; escalating a sandboxed
-//! attempt requires a fresh review of the retry.
-use crate::config::NetworkProxySpec;
-use crate::guardian::GuardianReviewContext;
-use crate::network_policy_decision::network_approval_context_from_payload;
-use crate::sandboxing::SandboxPermissions;
-use crate::tools::flat_tool_name;
+//! Run tools under the execution environment's selected filesystem and network policy.
 use crate::tools::network_approval::ActiveNetworkApproval;
 use crate::tools::network_approval::DeferredNetworkApproval;
 use crate::tools::network_approval::NetworkApprovalSpec;
 use crate::tools::network_approval::begin_network_approval;
 use crate::tools::network_approval::finish_deferred_network_approval;
-use crate::tools::sandboxing::ExecApprovalRequirement;
 use crate::tools::sandboxing::SandboxAttempt;
 use crate::tools::sandboxing::SandboxOverride;
 use crate::tools::sandboxing::ToolCtx;
 use crate::tools::sandboxing::ToolError;
 use crate::tools::sandboxing::ToolRuntime;
-use crate::tools::sandboxing::default_exec_approval_requirement;
-use crate::tools::sandboxing::ensure_executor_can_escalate_with_denied_reads;
-use crate::tools::sandboxing::ensure_native_sandbox;
-use crate::tools::sandboxing::sandbox_override_for_first_attempt;
-use codex_otel::ToolDecisionSource;
-use codex_protocol::error::CodexErrorDetails;
-use codex_protocol::error::SandboxErr;
-use codex_protocol::exec_output::ExecToolCallOutput;
-use codex_protocol::models::PermissionProfile;
-use codex_protocol::permissions::PROTECTED_METADATA_PATH_NAMES;
-use codex_protocol::permissions::file_system_root;
-use codex_protocol::protocol::AskForApproval;
-use codex_protocol::protocol::ReviewDecision;
 use codex_sandboxing::SandboxManager;
 use codex_sandboxing::SandboxSelection;
 use codex_sandboxing::SandboxType;
-use codex_sandboxing::policy_transforms::effective_network_sandbox_policy;
 use codex_utils_path_uri::PathConvention;
 use std::sync::Arc;
-use std::time::Instant;
 
 pub(crate) struct ToolOrchestrator;
 
@@ -118,10 +95,42 @@ impl ToolOrchestrator {
         T: ToolRuntime<Rq, Out>,
     {
         let environment = tool.turn_environment(req);
-        let sandbox_manager = SandboxManager::new();
-        let permission_profile = environment.permission_profile();
-        let workspace_roots = environment.workspace_roots();
+        // Keep :slash_tmp restrictions when the executor path convention is unknown.
+        let sandbox_manager = SandboxManager::new().with_executor_path_convention(
+            environment
+                .executor_path_convention()
+                .unwrap_or(PathConvention::Posix),
+        );
+        #[cfg(target_os = "macos")]
+        let sandbox_manager = sandbox_manager.with_allowed_symlinked_codex_home(
+            environment
+                .environment()
+                .local_runtime_paths()
+                .and_then(|paths| paths.allowed_symlinked_codex_home.clone()),
+        );
         let sandbox_config = environment.config();
+        let workspace_roots = environment.workspace_roots();
+        let executor_managed_process_sandbox = tool.uses_executor_managed_process_sandbox(req);
+        let permission_profile = environment.permission_profile();
+        let permissions = if executor_managed_process_sandbox {
+            // Executor-native roots remain symbolic until the executor applies its own sandbox.
+            permission_profile.clone()
+        } else {
+            environment.permission_profile_with_workspace_roots()
+        };
+        let turn = &tool_ctx.step_context.turn;
+        let network_spec = tool.network_approval_spec(req, tool_ctx);
+        let managed_network = turn.network_for(permission_profile).is_some()
+            || sandbox_config
+                .network_policy
+                .as_ref()
+                .is_some_and(|policy| policy.requires_proxy)
+            || network_spec
+                .as_ref()
+                .is_some_and(|spec| spec.network.is_some());
+        let preference = tool.sandbox_preference();
+        let sandbox_requested =
+            sandbox_manager.should_sandbox(&permissions, preference, managed_network);
         let sandbox_cwd = tool
             .sandbox_cwd(req)
             .cloned()
@@ -130,17 +139,39 @@ impl ToolOrchestrator {
             sandbox_config.windows_sandbox_type,
             sandbox_config.windows_sandbox_level,
         );
+        if sandbox_requested
+            && !executor_managed_process_sandbox
+            && sandbox_manager.select_initial(
+                &permissions,
+                preference,
+                windows_sandbox_type,
+                managed_network,
+            ) == SandboxType::None
+        {
+            return Err(ToolError::Rejected(
+                "The selected permission profile requires an unavailable sandbox.".into(),
+            ));
+        }
+        // Run once with the selected authority. A denial must not start an
+        // unrestricted retry, even in the owner's no-prompt harness.
         let attempt = SandboxAttempt {
-            sandbox_override: SandboxOverride::BypassSandboxFirstAttempt,
-            local_selection: SandboxSelection::Explicit(SandboxType::None),
-            sandbox_requested: false,
-            permissions: permission_profile,
+            sandbox_override: SandboxOverride::NoOverride,
+            local_selection: SandboxSelection::Platform {
+                preference,
+                windows_sandbox: windows_sandbox_type,
+            },
+            sandbox_requested,
+            permissions: &permissions,
             exec_server_permissions: permission_profile,
-            enforce_managed_network: false,
+            enforce_managed_network: managed_network,
             manager: &sandbox_manager,
             sandbox_cwd: &sandbox_cwd,
             workspace_roots,
-            sandbox_exe: None,
+            sandbox_exe: if cfg!(windows) {
+                turn.config.codex_self_exe.as_ref()
+            } else {
+                turn.config.codex_linux_sandbox_exe.as_ref()
+            },
             use_legacy_landlock: sandbox_config.use_legacy_landlock,
             windows_sandbox_type,
             windows_sandbox_level: sandbox_config.windows_sandbox_level,
@@ -148,28 +179,10 @@ impl ToolOrchestrator {
             network_proxy: None,
         };
         let (output, deferred_network_approval) =
-            Self::run_attempt(tool, req, tool_ctx, &attempt, None).await;
+            Self::run_attempt(tool, req, tool_ctx, &attempt, network_spec).await;
         Ok(OrchestratorRunResult {
             output: output?,
             deferred_network_approval,
         })
     }
-}
-
-fn sandbox_outcome_from_tool_error(err: &ToolError) -> Option<&'static str> {
-    match err {
-        ToolError::Codex(err) => match err.details() {
-            CodexErrorDetails::Sandbox(SandboxErr::Denied { .. }) => Some("denied"),
-            CodexErrorDetails::Sandbox(SandboxErr::Timeout { .. }) => Some("timed_out"),
-            CodexErrorDetails::Sandbox(SandboxErr::Signal(_)) => Some("signal"),
-            _ => None,
-        },
-        ToolError::Rejected(_) => None,
-    }
-}
-
-fn build_denial_reason_from_output(_output: &ExecToolCallOutput) -> String {
-    // Keep approval reason terse and stable for UX/tests, but accept the
-    // output so we can evolve heuristics later without touching call sites.
-    "command failed; retry without sandbox?".to_string()
 }
